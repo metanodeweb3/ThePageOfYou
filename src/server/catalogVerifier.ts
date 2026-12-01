@@ -1,9 +1,13 @@
 /**
- * Real-World Catalog Verifier for "The Page of You"
+ * Real-World Catalog Verifier & Free Pre-Discovery Engine for "The Page of You"
  *
- * Strictly verifies AI-suggested cultural references (books, songs, movies/TV,
- * video games, fine art) against free, real-world public catalog APIs BEFORE
- * any entry is shown to users or persisted to cache/Firestore.
+ * 1. Pre-discovers real-world, commercially released cultural leads from free
+ *    authoritative public APIs (Open Library, Deezer, Wikipedia, Art Institute of
+ *    Chicago, The Met Museum) so non-curated names like "Gregor" reliably surface
+ *    genuine buyable works across books, songs, films, video games, and fine art.
+ *
+ * 2. Strictly verifies every AI-suggested cultural reference against real-world
+ *    catalog APIs BEFORE any entry is shown to users or persisted to cache/Firestore.
  *
  * Fail-closed policy: if no real-world catalog confirms an item exists, it is
  * silently dropped so fabricated products can never appear on the site.
@@ -11,12 +15,21 @@
 
 export type VerifiableCategory = 'books' | 'songs' | 'movies' | 'games' | 'art';
 
-const USER_AGENT = 'ThePageOfYou/1.0 (https://thepageofyou.com; catalog-verifier)';
+export interface CatalogDiscoveryResult {
+  books: string[];
+  songs: string[];
+  games: string[];
+  art: string[];
+}
+
+const USER_AGENT = 'ThePageOfYou/1.1 (https://thepageofyou.com; catalog-verifier)';
 const FETCH_TIMEOUT_MS = 4500;
+const DISCOVERY_TIMEOUT_MS = 3200;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_CACHE_SIZE = 4000;
 
 const verificationCache = new Map<string, { verified: boolean; timestamp: number }>();
+const discoveryCache = new Map<string, { result: CatalogDiscoveryResult; timestamp: number }>();
 
 const BANNED_GAME_PORTALS = [
   'crazygames',
@@ -30,6 +43,20 @@ const BANNED_GAME_PORTALS = [
   'y8.com',
   'y8 games',
   'kongregate',
+  'big fish games',
+];
+
+const SONG_SPAM_KEYWORDS = [
+  'karaoke',
+  'tribute to',
+  'in the style of',
+  'ringtone',
+  'lullaby version',
+  'made famous by',
+  'backing track',
+  '8-bit',
+  'sped up',
+  'slowed + reverb',
 ];
 
 const STOP_WORDS = new Set([
@@ -62,6 +89,104 @@ const STOP_WORDS = new Set([
   'das',
 ]);
 
+const GAME_WIKI_KEYWORDS = [
+  'video game',
+  'role-playing',
+  'tactical role-playing',
+  'action-adventure',
+  'platform game',
+  'fighting game',
+  'arcade game',
+  'first-person shooter',
+  'survival horror',
+  'strategy game',
+  'adventure game',
+  'simulation game',
+  'puzzle game',
+  'action game',
+  'jrpg',
+  'mmorpg',
+  'roguelike',
+  'metroidvania',
+  'developed by',
+  'published by',
+  'nintendo',
+  'intelligent systems',
+  'playstation',
+  'xbox',
+  'sega',
+  'capcom',
+  'square enix',
+  'konami',
+  'bandai namco',
+  'ubisoft',
+  'bethesda',
+  'bioware',
+  'blizzard',
+  'fromsoftware',
+  'valve',
+  'rockstar',
+  'gameplay',
+  'playable character',
+  'player character',
+  'nintendo 3ds',
+  'nintendo switch',
+  'game boy',
+];
+
+const ART_WIKI_KEYWORDS = [
+  'painting',
+  'sculpture',
+  'sculptor',
+  'painter',
+  'oil on canvas',
+  'canvas',
+  'fresco',
+  'mural',
+  'artwork',
+  'installation',
+  'museum',
+  'louvre',
+  'gallery',
+  'painted by',
+  'artist',
+  'portrait',
+  'etching',
+  'lithograph',
+  'photograph',
+  'watercolor',
+  'statue',
+  'woodcut',
+  'engraving',
+  'carving',
+  'masterpiece',
+  'exhibition',
+  'biennale',
+];
+
+// Lightweight sequential queue for MusicBrainz (strict 1 req/sec rate limit)
+let musicBrainzQueue: Promise<void> = Promise.resolve();
+let lastMusicBrainzCall = 0;
+
+async function runMusicBrainzQueued<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = musicBrainzQueue;
+  let release!: () => void;
+  musicBrainzQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    const elapsed = Date.now() - lastMusicBrainzCall;
+    if (elapsed < 1050) {
+      await new Promise((r) => setTimeout(r, 1050 - elapsed));
+    }
+    lastMusicBrainzCall = Date.now();
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
 function getCachedVerification(key: string): boolean | null {
   const entry = verificationCache.get(key);
   if (!entry) return null;
@@ -82,6 +207,18 @@ function setCachedVerification(key: string, verified: boolean) {
 
 function stripDiacritics(input: string): string {
   return input.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasWholeWord(text: string, word: string): boolean {
+  const normText = stripDiacritics(text || '').toLowerCase();
+  const normWord = stripDiacritics(word || '').toLowerCase().trim();
+  if (!normText || !normWord) return false;
+  const rx = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(normWord)}(?:$|[^a-z0-9])`, 'i');
+  return rx.test(normText);
 }
 
 /**
@@ -117,8 +254,8 @@ function getSignificantTokens(norm: string): string[] {
 
 /**
  * Strict title matcher designed to accept edition/subtitle variations
- * (e.g., "The Last of Us" vs "The Last of Us™ Part I") while rejecting
- * coincidental partial overlaps.
+ * (e.g., "The Last of Us" vs "The Last of Us™ Part I" or "Fire Emblem: Awakening"
+ * vs "Fire Emblem Awakening") while rejecting coincidental partial overlaps.
  */
 function titlesMatch(candidateRaw: string, actualRaw: string): boolean {
   const cand = normalizeTitle(candidateRaw);
@@ -181,7 +318,6 @@ function creatorsMatch(expectedRaw: string | undefined, actualRaw: string | unde
   if (expectedTokens.length === 0) return true;
 
   const actualTokens = new Set(actual.split(/\s+/));
-  // Surname (last token) is strongest identifier for people; check exact token match
   const surname = expectedTokens[expectedTokens.length - 1];
   if (surname.length >= 4 && actualTokens.has(surname)) return true;
 
@@ -193,20 +329,60 @@ function stripHtmlTags(html: string): string {
   return html.replace(/<[^>]+>/g, ' ').replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/\s+/g, ' ');
 }
 
-async function fetchJsonSafe(url: string): Promise<any | null> {
+async function fetchJsonSafe(url: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<any | null> {
   try {
     const res = await fetch(url, {
       headers: {
         'User-Agent': USER_AGENT,
         Accept: 'application/json',
       },
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return null;
     return await res.json();
   } catch {
     return null;
   }
+}
+
+/**
+ * Checks Wikipedia REST summary for an exact page title (auto-follows redirects,
+ * e.g. "Fire Emblem: Awakening" -> "Fire Emblem Awakening").
+ */
+async function verifyViaWikipediaSummary(
+  title: string,
+  requiredKeywords: string[],
+  creator?: string
+): Promise<boolean> {
+  const cleanPageTitle = title.trim().replace(/\s+/g, '_');
+  if (!cleanPageTitle) return false;
+
+  const data = await fetchJsonSafe(
+    `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(cleanPageTitle)}`
+  );
+  if (!data || data.type === 'disambiguation' || data.type === 'https://mediawiki.org/wiki/HyperSwitch/errors/not_found') {
+    return false;
+  }
+
+  const pageTitle = String(data.title || '');
+  const extract = `${String(data.description || '')} ${String(data.extract || '')}`.toLowerCase();
+  const combined = `${pageTitle.toLowerCase()} ${extract}`;
+
+  if (!titlesMatch(title, pageTitle)) return false;
+
+  const hasKeyword = requiredKeywords.some((kw) => combined.includes(kw));
+  if (!hasKeyword) return false;
+
+  if (creator && creator.trim()) {
+    const creatorNorm = normalizeTitle(creator);
+    const creatorTokens = creatorNorm.split(/\s+/).filter((t) => t.length >= 4 && !STOP_WORDS.has(t));
+    const surname = creatorTokens[creatorTokens.length - 1];
+    if (surname && !stripDiacritics(combined).includes(surname)) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 async function verifyViaWikipedia(
@@ -218,31 +394,76 @@ async function verifyViaWikipedia(
   const query = `${title} ${extraQuery}`.trim();
   const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
     query
+  )}&format=json&srlimit=8&utf8=1`;
+  const data = await fetchJsonSafe(url);
+  const results: any[] = data?.query?.search || [];
+
+  if (Array.isArray(results) && results.length > 0) {
+    for (const hit of results) {
+      const hitTitle = String(hit?.title || '');
+      const snippet = stripHtmlTags(String(hit?.snippet || '')).toLowerCase();
+      const combinedText = `${hitTitle.toLowerCase()} ${snippet}`;
+
+      if (!titlesMatch(title, hitTitle)) continue;
+
+      const hasKeyword = requiredKeywords.some((kw) => combinedText.includes(kw));
+      if (!hasKeyword) continue;
+
+      if (creator && creator.trim()) {
+        const creatorNorm = normalizeTitle(creator);
+        const creatorTokens = creatorNorm.split(/\s+/).filter((t) => t.length >= 4 && !STOP_WORDS.has(t));
+        const surname = creatorTokens[creatorTokens.length - 1];
+        if (surname && !stripDiacritics(combinedText).includes(surname)) {
+          continue;
+        }
+      }
+
+      return true;
+    }
+  }
+
+  // Fallback to exact Wikipedia page summary (handles redirects & long lead paragraphs)
+  return verifyViaWikipediaSummary(title, requiredKeywords, creator);
+}
+
+/**
+ * Verifies a work mentioned inside a verified creator's Wikipedia article
+ * (critical for museum fine art & album tracks that don't have standalone articles).
+ */
+async function verifyViaCreatorWikipediaPage(
+  workTitle: string,
+  creator: string,
+  requiredKeywords: string[]
+): Promise<boolean> {
+  if (!creator || !creator.trim() || !workTitle || !workTitle.trim()) return false;
+
+  const searchQuery = `"${creator}" ${workTitle}`;
+  const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+    searchQuery
   )}&format=json&srlimit=6&utf8=1`;
   const data = await fetchJsonSafe(url);
   const results: any[] = data?.query?.search || [];
   if (!Array.isArray(results) || results.length === 0) return false;
 
+  const workTokens = getSignificantTokens(normalizeTitle(workTitle));
+  if (workTokens.length === 0) return false;
+
   for (const hit of results) {
     const hitTitle = String(hit?.title || '');
     const snippet = stripHtmlTags(String(hit?.snippet || '')).toLowerCase();
-    const combinedText = `${hitTitle.toLowerCase()} ${snippet}`;
+    const normSnippet = stripDiacritics(snippet);
 
-    if (!titlesMatch(title, hitTitle)) continue;
+    // Article title must match the creator (e.g., "Gregor Erhart", "Gregor Schneider")
+    if (!creatorsMatch(creator, hitTitle) && !titlesMatch(creator, hitTitle)) continue;
 
-    const hasKeyword = requiredKeywords.some((kw) => combinedText.includes(kw));
-    if (!hasKeyword) continue;
+    // Snippet must confirm the artwork/song tokens appear on that creator's page
+    const matchedWorkTokens = workTokens.filter((t) => normSnippet.includes(t)).length;
+    const minNeeded = workTokens.length === 1 ? 1 : Math.ceil(workTokens.length * 0.6);
+    if (matchedWorkTokens < minNeeded) continue;
 
-    if (creator && creator.trim()) {
-      const creatorNorm = normalizeTitle(creator);
-      const creatorTokens = creatorNorm.split(/\s+/).filter((t) => t.length >= 4 && !STOP_WORDS.has(t));
-      const surname = creatorTokens[creatorTokens.length - 1];
-      if (surname && !stripDiacritics(combinedText).includes(surname)) {
-        continue;
-      }
-    }
-
-    return true;
+    // Confirm creator's Wikipedia summary is genuinely in the expected creative domain
+    const summaryOk = await verifyViaWikipediaSummary(hitTitle, requiredKeywords);
+    if (summaryOk) return true;
   }
 
   return false;
@@ -287,7 +508,7 @@ async function verifyBook(item: { title?: string; author?: string }): Promise<bo
   return verifyViaWikipedia(
     title,
     author ? `${author} book novel` : 'book novel',
-    ['novel', 'book', 'short story', 'poem', 'play', 'memoir', 'biography', 'written by', 'author', 'published'],
+    ['novel', 'book', 'novella', 'short story', 'poem', 'play', 'memoir', 'biography', 'written by', 'author', 'published'],
     author
   );
 }
@@ -297,7 +518,18 @@ async function verifySong(item: { title?: string; artist?: string }): Promise<bo
   const artist = String(item?.artist || '').trim();
   if (!title || !artist) return false;
 
-  // 1. Apple iTunes Music Search API (free, no key, real commercial recordings)
+  // 1. Deezer Public Search API (free, no key, reliable commercial catalog, generous rate limits)
+  const deezerData = await fetchJsonSafe(
+    `https://api.deezer.com/search?q=${encodeURIComponent(`${title} ${artist}`)}&limit=8`
+  );
+  const deezerTracks: any[] = deezerData?.data || [];
+  for (const t of deezerTracks) {
+    if (titlesMatch(title, String(t?.title || '')) && creatorsMatch(artist, String(t?.artist?.name || ''))) {
+      return true;
+    }
+  }
+
+  // 2. Apple iTunes Music Search API (free, no key, real commercial recordings)
   const itunesData = await fetchJsonSafe(
     `https://itunes.apple.com/search?term=${encodeURIComponent(`${title} ${artist}`)}&entity=song&limit=8`
   );
@@ -308,19 +540,33 @@ async function verifySong(item: { title?: string; artist?: string }): Promise<bo
     }
   }
 
-  // 2. Wikipedia song verification (catches classic/historical songs or alternate spellings)
-  const wikiOk = await verifyViaWikipedia(
-    title,
-    `${artist} song`,
-    ['song', 'single', 'album', 'track', 'recorded by', 'released', 'singer', 'band', 'musician', 'ballad', 'soundtrack'],
-    artist
-  );
+  // 3. Wikipedia song or recording artist verification
+  const songKeywords = [
+    'song',
+    'single',
+    'album',
+    'track',
+    'recorded by',
+    'released',
+    'singer',
+    'band',
+    'musician',
+    'ballad',
+    'soundtrack',
+    'composer',
+  ];
+  const wikiOk = await verifyViaWikipedia(title, `${artist} song`, songKeywords, artist);
   if (wikiOk) return true;
 
-  // 3. MusicBrainz Recording Search API (free, open music encyclopedia)
+  const artistPageOk = await verifyViaCreatorWikipediaPage(title, artist, songKeywords);
+  if (artistPageOk) return true;
+
+  // 4. MusicBrainz Recording Search API (serialized to prevent 503 rate-limit drops)
   const mbQuery = `recording:"${title.replace(/"/g, '')}" AND artist:"${artist.replace(/"/g, '')}"`;
-  const mbData = await fetchJsonSafe(
-    `https://musicbrainz.org/ws/2/recording/?query=${encodeURIComponent(mbQuery)}&fmt=json&limit=5`
+  const mbData = await runMusicBrainzQueued(() =>
+    fetchJsonSafe(
+      `https://musicbrainz.org/ws/2/recording/?query=${encodeURIComponent(mbQuery)}&fmt=json&limit=5`
+    )
   );
   const recordings: any[] = mbData?.recordings || [];
   for (const rec of recordings) {
@@ -395,28 +641,11 @@ async function verifyGame(item: { title?: string; developer?: string }): Promise
   }
 
   // 2. Wikipedia Video Game verification (covers Nintendo, PlayStation, Xbox, retro & arcade classics)
-  return verifyViaWikipedia(title, '"video game"', [
-    'video game',
-    'action-adventure',
-    'role-playing game',
-    'platform game',
-    'fighting game',
-    'arcade game',
-    'first-person shooter',
-    'survival horror',
-    'developed by',
-    'published by',
-    'nintendo',
-    'playstation',
-    'xbox',
-    'sega',
-    'capcom',
-    'square enix',
-    'konami',
-    'bandai namco',
-    'gameplay',
-    'playable character',
-  ]);
+  // Check exact summary first (handles "Fire Emblem: Awakening" -> "Fire Emblem Awakening" cleanly)
+  const directSummaryOk = await verifyViaWikipediaSummary(title, GAME_WIKI_KEYWORDS);
+  if (directSummaryOk) return true;
+
+  return verifyViaWikipedia(title, 'video game', GAME_WIKI_KEYWORDS);
 }
 
 async function verifyArt(item: { title?: string; artist?: string }): Promise<boolean> {
@@ -424,7 +653,30 @@ async function verifyArt(item: { title?: string; artist?: string }): Promise<boo
   const artist = String(item?.artist || '').trim();
   if (!title) return false;
 
-  // 1. Art Institute of Chicago Public API (free, authoritative museum catalog)
+  // 1. The Metropolitan Museum of Art Public API (free, ~490,000 museum works)
+  const metQuery = artist ? `${title} ${artist}` : title;
+  const metSearch = await fetchJsonSafe(
+    `https://collectionapi.metmuseum.org/public/collection/v1/search?q=${encodeURIComponent(metQuery)}`
+  );
+  const metIds: number[] = Array.isArray(metSearch?.objectIDs) ? metSearch.objectIDs.slice(0, 3) : [];
+  if (metIds.length > 0) {
+    const metObjects = await Promise.all(
+      metIds.map((id) =>
+        fetchJsonSafe(`https://collectionapi.metmuseum.org/public/collection/v1/objects/${id}`, 3500)
+      )
+    );
+    for (const obj of metObjects) {
+      if (
+        obj &&
+        titlesMatch(title, String(obj.title || '')) &&
+        creatorsMatch(artist, String(obj.artistDisplayName || ''))
+      ) {
+        return true;
+      }
+    }
+  }
+
+  // 2. Art Institute of Chicago Public API (free, authoritative museum catalog)
   const aicQuery = artist ? `${title} ${artist}` : title;
   const aicData = await fetchJsonSafe(
     `https://api.artic.edu/api/v1/artworks/search?q=${encodeURIComponent(aicQuery)}&limit=6&fields=title,artist_title`
@@ -436,32 +688,205 @@ async function verifyArt(item: { title?: string; artist?: string }): Promise<boo
     }
   }
 
-  // 2. Wikipedia Fine Art verification (requires matching artwork title + art context + artist surname)
-  return verifyViaWikipedia(
+  // 3. Wikipedia standalone artwork page verification
+  const wikiArtOk = await verifyViaWikipedia(
     title,
     artist ? `${artist} painting sculpture artwork` : 'painting sculpture artwork',
-    [
-      'painting',
-      'sculpture',
-      'oil on canvas',
-      'canvas',
-      'fresco',
-      'mural',
-      'artwork',
-      'museum',
-      'gallery',
-      'painted by',
-      'artist',
-      'portrait',
-      'etching',
-      'lithograph',
-      'photograph',
-      'watercolor',
-      'statue',
-      'masterpiece',
-    ],
+    ART_WIKI_KEYWORDS,
     artist
   );
+  if (wikiArtOk) return true;
+
+  // 4. Wikipedia artist-page verification (catches famous museum works listed on an artist's page,
+  // e.g. Gregor Erhart's "Saint Mary Magdalene" or Gregor Schneider's "Haus u r")
+  if (artist) {
+    const artistPageOk = await verifyViaCreatorWikipediaPage(title, artist, ART_WIKI_KEYWORDS);
+    if (artistPageOk) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Free Public Catalog Pre-Discovery ($0 API cost).
+ * Searches Open Library, Deezer, Wikipedia, and Art Institute of Chicago in parallel
+ * to supply real, commercially published leads into Gemini's prompt for non-curated names.
+ */
+export async function discoverRealWorldCandidates(personName: string): Promise<CatalogDiscoveryResult> {
+  const clean = personName.trim();
+  const cacheKey = normalizeTitle(clean);
+  if (!cacheKey || cacheKey.length < 2) {
+    return { books: [], songs: [], games: [], art: [] };
+  }
+
+  const cached = discoveryCache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
+    return cached.result;
+  }
+
+  const [books, songs, games, art] = await Promise.all([
+    // 1. Books (Open Library)
+    (async (): Promise<string[]> => {
+      const data = await fetchJsonSafe(
+        `https://openlibrary.org/search.json?title=${encodeURIComponent(clean)}&limit=8&fields=title,author_name,first_publish_year`,
+        DISCOVERY_TIMEOUT_MS
+      );
+      const docs: any[] = data?.docs || [];
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const doc of docs) {
+        const t = String(doc?.title || '').trim();
+        const a = Array.isArray(doc?.author_name) ? String(doc.author_name[0] || '').trim() : '';
+        const y = doc?.first_publish_year ? String(doc.first_publish_year) : '';
+        if (!t || !a || !hasWholeWord(t, clean)) continue;
+        const key = normalizeTitle(t);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        out.push(`"${t}" by ${a}${y ? ` (${y})` : ''}`);
+        if (out.length >= 3) break;
+      }
+      return out;
+    })(),
+
+    // 2. Songs (Deezer — real commercial releases matching song title or recording artist)
+    (async (): Promise<string[]> => {
+      const data = await fetchJsonSafe(
+        `https://api.deezer.com/search?q=${encodeURIComponent(clean)}&limit=15`,
+        DISCOVERY_TIMEOUT_MS
+      );
+      const tracks: any[] = data?.data || [];
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const track of tracks) {
+        const t = String(track?.title_short || track?.title || '').trim();
+        const a = String(track?.artist?.name || '').trim();
+        if (!t || !a) continue;
+        const combined = `${t} ${a}`.toLowerCase();
+        if (SONG_SPAM_KEYWORDS.some((bad) => combined.includes(bad))) continue;
+        if (!hasWholeWord(t, clean) && !hasWholeWord(a, clean)) continue;
+        const key = `${normalizeTitle(t)}::${normalizeTitle(a)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(`"${t}" by ${a}`);
+        if (out.length >= 3) break;
+      }
+      return out;
+    })(),
+
+    // 3. Video Games (Wikipedia — finds playable characters & titles across Nintendo/Sony/Xbox/PC)
+    (async (): Promise<string[]> => {
+      const q = `"${clean}" "video game"`;
+      const data = await fetchJsonSafe(
+        `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+          q
+        )}&format=json&srlimit=8&utf8=1`,
+        DISCOVERY_TIMEOUT_MS
+      );
+      const hits: any[] = data?.query?.search || [];
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const hit of hits) {
+        const hitTitle = String(hit?.title || '').trim();
+        const snippet = stripHtmlTags(String(hit?.snippet || '')).trim();
+        const lowerTitle = hitTitle.toLowerCase();
+        if (!hitTitle) continue;
+        if (lowerTitle.startsWith('list of ') && !snippet.toLowerCase().includes('video game')) continue;
+        if (!hasWholeWord(`${hitTitle} ${snippet}`, clean)) continue;
+        const combined = `${lowerTitle} ${snippet.toLowerCase()}`;
+        if (!GAME_WIKI_KEYWORDS.some((kw) => combined.includes(kw))) continue;
+        const cleanTitle = hitTitle.replace(/\s*\([^)]*video game[^)]*\)\s*$/i, '').trim();
+        const key = normalizeTitle(cleanTitle);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        out.push(`"${cleanTitle}" — ${snippet.slice(0, 110)}`);
+        if (out.length >= 3) break;
+      }
+      return out;
+    })(),
+
+    // 4. Fine Art (Art Institute of Chicago + Wikipedia recognized painters/sculptors)
+    (async (): Promise<string[]> => {
+      const [aicData, wikiArtistData] = await Promise.all([
+        fetchJsonSafe(
+          `https://api.artic.edu/api/v1/artworks/search?q=${encodeURIComponent(clean)}&limit=6&fields=title,artist_title,date_display`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+        fetchJsonSafe(
+          `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+            `"${clean}" (painter OR sculptor OR "fine art" OR "visual artist")`
+          )}&format=json&srlimit=6&utf8=1`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+      ]);
+
+      const out: string[] = [];
+      const seen = new Set<string>();
+
+      const aicItems: any[] = aicData?.data || [];
+      for (const item of aicItems) {
+        const t = String(item?.title || '').trim();
+        const a = String(item?.artist_title || '').trim();
+        const y = String(item?.date_display || '').trim();
+        if (!t || !a) continue;
+        if (!hasWholeWord(t, clean) && !hasWholeWord(a, clean)) continue;
+        const key = normalizeTitle(t);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        out.push(`"${t}" by ${a}${y ? ` (${y})` : ''} [Art Institute of Chicago]`);
+        if (out.length >= 2) break;
+      }
+
+      const artistHits: any[] = wikiArtistData?.query?.search || [];
+      for (const hit of artistHits) {
+        const hitTitle = String(hit?.title || '').trim();
+        const snippet = stripHtmlTags(String(hit?.snippet || '')).trim();
+        if (!hitTitle || !hasWholeWord(hitTitle, clean)) continue;
+        const combined = `${hitTitle.toLowerCase()} ${snippet.toLowerCase()}`;
+        if (!ART_WIKI_KEYWORDS.some((kw) => combined.includes(kw))) continue;
+        const key = normalizeTitle(hitTitle);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        out.push(`Artist: ${hitTitle} — ${snippet.slice(0, 110)}`);
+        if (out.length >= 3) break;
+      }
+
+      return out;
+    })(),
+  ]);
+
+  const result: CatalogDiscoveryResult = { books, songs, games, art };
+
+  if (discoveryCache.size >= 1500) {
+    const oldestKey = discoveryCache.keys().next().value;
+    if (oldestKey) discoveryCache.delete(oldestKey);
+  }
+  discoveryCache.set(cacheKey, { result, timestamp: Date.now() });
+
+  return result;
+}
+
+/**
+ * Formats pre-discovered real-world leads into a compact prompt block (~150-250 tokens max).
+ */
+export function formatDiscoveryLeadsForPrompt(
+  leads: CatalogDiscoveryResult,
+  targetCategory: VerifiableCategory | 'all' = 'all'
+): string {
+  const lines: string[] = [];
+  if ((targetCategory === 'all' || targetCategory === 'books') && leads.books.length > 0) {
+    lines.push(`- Books: ${leads.books.join(' | ')}`);
+  }
+  if ((targetCategory === 'all' || targetCategory === 'songs') && leads.songs.length > 0) {
+    lines.push(`- Songs: ${leads.songs.join(' | ')}`);
+  }
+  if ((targetCategory === 'all' || targetCategory === 'games') && leads.games.length > 0) {
+    lines.push(`- Video Games: ${leads.games.join(' | ')}`);
+  }
+  if ((targetCategory === 'all' || targetCategory === 'art') && leads.art.length > 0) {
+    lines.push(`- Fine Art: ${leads.art.join(' | ')}`);
+  }
+  if (lines.length === 0) return '';
+  return `\nVERIFIED PUBLIC CATALOG LEADS (prefer these real works or other 100%-certain mainstream works—never fabricate quotes or titles):\n${lines.join('\n')}`;
 }
 
 /**

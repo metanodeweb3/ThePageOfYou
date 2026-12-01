@@ -27,11 +27,16 @@ import {
   renderNameHtml,
   renderSongsHubHtml,
 } from './src/server/ssrRenderer';
-import { filterVerifiedCulturalItems, type VerifiableCategory } from './src/server/catalogVerifier';
+import {
+  discoverRealWorldCandidates,
+  filterVerifiedCulturalItems,
+  formatDiscoveryLeadsForPrompt,
+  type VerifiableCategory,
+} from './src/server/catalogVerifier';
 
 dotenv.config();
 
-const CURRENT_SCHEMA_VERSION = 4;
+const CURRENT_SCHEMA_VERSION = 5;
 
 const app = express();
 app.disable('x-powered-by');
@@ -52,14 +57,22 @@ app.use((req, res, next) => {
   next();
 });
 
-// Initialize Firestore Server Instance lazily
+// Initialize Firestore Server Instance lazily (supports Cloud Run FIREBASE_CONFIG_JSON env var or local JSON file)
 let firestoreDb: any = null;
 function getFirestoreDb() {
   if (firestoreDb) return firestoreDb;
   try {
-    const configPath = path.join(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(configPath)) {
-      const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+    let config: any = null;
+    const envJson = process.env.FIREBASE_CONFIG_JSON;
+    if (envJson && envJson.trim().startsWith('{')) {
+      config = JSON.parse(envJson);
+    } else {
+      const configPath = path.join(process.cwd(), 'firebase-applet-config.json');
+      if (fs.existsSync(configPath)) {
+        config = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+      }
+    }
+    if (config && config.projectId) {
       const fbApp = getApps().length > 0 ? getApps()[0] : initializeApp(config);
       firestoreDb = getFirestore(fbApp, config.firestoreDatabaseId || '(default)');
       return firestoreDb;
@@ -570,17 +583,30 @@ app.post('/api/lookup', async (req, res) => {
 
   const lookupPromise = (async () => {
     try {
+      // Free public catalog pre-discovery ($0 API cost) so rare names surface real buyable works
+      const discoveryLeads = await discoverRealWorldCandidates(cleanName).catch(() => ({
+        books: [],
+        songs: [],
+        games: [],
+        art: [],
+      }));
+      const leadsBlock = formatDiscoveryLeadsForPrompt(discoveryLeads, 'all');
+
       const prompt = `Cultural historian for "The Page of You". Return strict JSON for the name "${cleanName}".
 
-GOAL: Provide UP TO 2-3 widely known, commercially released, verifiable entries per category (books, songs, movies, games, art) ONLY where genuinely available.
+GOAL: Provide UP TO 2-3 widely known, commercially released, verifiable entries per category (books, songs, movies, games, art) wherever genuinely available.
 VALID CONNECTIONS FOR "${cleanName}":
-- Notable real-world characters, historical figures, authors, actors, or artists named "${cleanName}"
-- Real, mainstream books, songs, films/TV, commercial video games, or recognized museum artworks explicitly featuring "${cleanName}" in title, lyrics, dialogue, lore, or creator.
+- Books: mainstream published novels/stories featuring a character named "${cleanName}", "${cleanName}" in the title, or a renowned author named "${cleanName}".
+- Songs: real commercial songs featuring "${cleanName}" in the title/lyrics OR notable tracks by a recognized recording artist named "${cleanName}".
+- Movies/TV: mainstream films or TV series featuring a character named "${cleanName}" or a prominent actor/director named "${cleanName}".
+- Video Games: commercial console/PC games (Nintendo, PlayStation, Xbox, Steam) featuring a playable character, boss, or notable NPC named "${cleanName}" (e.g., RPG/strategy/action franchises) or "${cleanName}" in the title.
+- Fine Art: recognized museum paintings/sculptures/installations depicting or titled "${cleanName}", OR signature museum works by a recognized painter/sculptor/artist named "${cleanName}".${leadsBlock}
 STRICT ANTI-HALLUCINATION RULES:
 - Real, commercially published, verifiable works ONLY. Never invent titles, studios, years, or quotes.
-- CRITICAL: If you are NOT 100% certain of real, widely known works for a category, return an empty array [] for that category. Returning [] is strictly preferred over guessing, stretching, or inventing.
+- Always explicitly mention "${cleanName}" in the title, quote, lyricsQuote, character, artist, author, or context field so the connection is clear.
+- CRITICAL: If you are NOT 100% certain of real, verifiable works for a category (even after checking the leads above), return an empty array [] for that category. Returning [] is strictly preferred over guessing or inventing.
 - NEVER invent obscure browser/Flash/casual portal games (e.g., CrazyGames, Poki, Big Fish Games, Miniclip) or self-published works.
-- Never confuse "${cleanName}" with similar-sounding different names.
+- Never confuse "${cleanName}" with similar-sounding different names (e.g. do not substitute "Gregory" for "Gregor").
 ETYMOLOGY & ACROSTIC:
 - origin: concise, historically accurate linguistic roots (e.g. "Old French / Greek").
 - meaning: concise, accurate meaning of "${cleanName}".
@@ -1016,14 +1042,25 @@ app.post('/api/enrich-category', async (req, res) => {
     return res.status(400).json({ error: 'Invalid enrichment category', items: [] });
   }
 
-  const prompt = `Cultural archivist for "The Page of You". For "${cleanName}": ${categoryInstruction}
+  const enrichLeads = await discoverRealWorldCandidates(cleanName).catch(() => ({
+    books: [],
+    songs: [],
+    games: [],
+    art: [],
+  }));
+  const enrichLeadsBlock = formatDiscoveryLeadsForPrompt(
+    enrichLeads,
+    targetCategory as VerifiableCategory | 'all'
+  );
+
+  const prompt = `Cultural archivist for "The Page of You". For "${cleanName}": ${categoryInstruction}${enrichLeadsBlock}
 STRICT ANTI-HALLUCINATION RULES:
-- Real, mainstream, commercially released works ONLY. Never invent titles, developers, years, or quotes.
+- Real, mainstream, commercially released works ONLY (including notable characters in console/PC games, commercial songs by or about "${cleanName}", or signature museum works by recognized artists named "${cleanName}"). Never invent titles, developers, years, or quotes.
 - CRITICAL: If you are NOT 100% certain of additional real, commercially published works not already listed, return an empty array []! Returning [] is strictly preferred over guessing or inventing.
 - NEVER invent obscure browser/Flash/casual portal titles (e.g., CrazyGames, Poki, Big Fish Games, Miniclip) or unverifiable works.
 - Must genuinely connect to "${cleanName}" (never similar-sounding different names).
 - Do NOT repeat any title already listed in: [${existingTitlesList}].
-- Always explicitly mention "${cleanName}" in the title, quote, lyricsQuote, character, or context field so the connection is clear.
+- Always explicitly mention "${cleanName}" in the title, quote, lyricsQuote, character, artist, author, or context field so the connection is clear.
 - Return strict JSON.`;
 
   const existingTitleSet = new Set(
