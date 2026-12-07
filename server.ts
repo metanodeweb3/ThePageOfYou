@@ -32,6 +32,7 @@ import {
   filterVerifiedCulturalItems,
   formatDiscoveryLeadsForPrompt,
   type VerifiableCategory,
+  type VerifiedMuseumArtwork,
 } from './src/server/catalogVerifier';
 
 dotenv.config();
@@ -274,6 +275,43 @@ function isCachedDataValid(data: any, searchName: string): boolean {
   }
 
   return totalValidItems >= 1;
+}
+
+/**
+ * Converts already-verified museum catalog objects (V&A, Cleveland Museum of Art, AIC, The Met)
+ * into clean ArtReference entries whenever Gemini omits fine art or guesses unverifiable titles.
+ */
+function buildDirectMuseumArtItems(
+  verifiedArtworks: VerifiedMuseumArtwork[],
+  existingTitleSet: Set<string>,
+  maxToAdd: number,
+  normalizedName: string,
+  idSuffix: string,
+  cleanName: string
+): any[] {
+  if (!Array.isArray(verifiedArtworks) || verifiedArtworks.length === 0 || maxToAdd <= 0) {
+    return [];
+  }
+  const added: any[] = [];
+  for (let i = 0; i < verifiedArtworks.length && added.length < maxToAdd; i++) {
+    const work = verifiedArtworks[i];
+    const titleKey = String(work?.title || '').trim().toLowerCase();
+    if (!titleKey || existingTitleSet.has(titleKey)) continue;
+
+    const candidate = {
+      id: `${normalizedName}-art-${idSuffix}-${added.length + 1}-${Date.now().toString(36)}`,
+      title: work.title,
+      artist: work.artist,
+      ...(work.year ? { year: work.year } : {}),
+      ...(work.medium ? { medium: work.medium } : {}),
+      quote: `${work.title} by ${work.artist}${work.year ? ` (${work.year})` : ''}${work.medium ? `, ${work.medium}` : ''} — held in the permanent collection of the ${work.museum}.`,
+    };
+
+    if (!isValidCulturalItem(candidate, cleanName)) continue;
+    existingTitleSet.add(titleKey);
+    added.push(candidate);
+  }
+  return added;
 }
 
 /**
@@ -586,6 +624,7 @@ app.post('/api/lookup', async (req, res) => {
         songs: [],
         games: [],
         art: [],
+        verifiedArtworks: [] as VerifiedMuseumArtwork[],
       }));
       const leadsBlock = formatDiscoveryLeadsForPrompt(discoveryLeads, 'all');
 
@@ -773,13 +812,30 @@ ETYMOLOGY & ACROSTIC:
           }));
         };
 
-        const [books, songs, movies, games, art] = await Promise.all([
+        const [books, songs, movies, games, geminiArt] = await Promise.all([
           ensureIdsAndVerify(parsedData.books, 'books'),
           ensureIdsAndVerify(parsedData.songs, 'songs'),
           ensureIdsAndVerify(parsedData.movies, 'movies'),
           ensureIdsAndVerify(parsedData.games, 'games'),
           ensureIdsAndVerify(parsedData.art, 'art'),
         ]);
+
+        // Top up Fine Art with already-verified museum catalog works if Gemini returned fewer than 2
+        const art = [...geminiArt];
+        if (art.length < 2 && discoveryLeads.verifiedArtworks.length > 0) {
+          const seenArtTitles = new Set(
+            art.map((a: any) => String(a?.title || '').trim().toLowerCase()).filter(Boolean)
+          );
+          const museumFallback = buildDirectMuseumArtItems(
+            discoveryLeads.verifiedArtworks,
+            seenArtTitles,
+            2 - art.length,
+            normalizedName,
+            'museum',
+            cleanName
+          );
+          art.push(...museumFallback);
+        }
 
         parsedData.name = cleanName;
         parsedData.books = books;
@@ -1052,6 +1108,7 @@ app.post('/api/enrich-category', async (req, res) => {
     songs: [],
     games: [],
     art: [],
+    verifiedArtworks: [] as VerifiedMuseumArtwork[],
   }));
   const enrichLeadsBlock = formatDiscoveryLeadsForPrompt(
     enrichLeads,
@@ -1130,14 +1187,18 @@ STRICT ANTI-HALLUCINATION RULES:
       }
 
       if (!enrichedData) {
-        return {
-          success: false,
-          category: targetCategory,
-          items: [],
-          message: lastModelError.startsWith('Timeout enriching')
-            ? 'Archive search timed out. Please try again in a moment.'
-            : 'No additional verified references were found right now.',
-        };
+        if (targetCategory === 'art' && enrichLeads.verifiedArtworks.length > 0) {
+          enrichedData = { art: [] };
+        } else {
+          return {
+            success: false,
+            category: targetCategory,
+            items: [],
+            message: lastModelError.startsWith('Timeout enriching')
+              ? 'Archive search timed out. Please try again in a moment.'
+              : 'No additional verified references were found right now.',
+          };
+        }
       }
 
       let addedCount = 0;
@@ -1167,6 +1228,27 @@ STRICT ANTI-HALLUCINATION RULES:
           }
         })
       );
+
+      // For Fine Art enrichment, top up directly from already-verified museum records if fewer than 2 items were added
+      if (targetCategory === 'art' && addedCount < 2 && enrichLeads.verifiedArtworks.length > 0) {
+        const currentArt = Array.isArray(enrichedData.art) ? enrichedData.art : [];
+        const seenArtTitles = new Set<string>([
+          ...existingTitleSet,
+          ...currentArt.map((a: any) => String(a?.title || '').trim().toLowerCase()).filter(Boolean),
+        ]);
+        const directMuseumArt = buildDirectMuseumArtItems(
+          enrichLeads.verifiedArtworks,
+          seenArtTitles,
+          2 - addedCount,
+          normalizedName,
+          'museum-enriched',
+          cleanName
+        );
+        if (directMuseumArt.length > 0) {
+          enrichedData.art = [...currentArt, ...directMuseumArt];
+          addedCount += directMuseumArt.length;
+        }
+      }
 
       if (addedCount === 0) {
         return {

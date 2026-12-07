@@ -11,5 +11,3 @@ firebase_applet_config*.xml
 bun.lock
 public/assets/aistudio/
 .aistudio/
-public/assets/aistudio/
-.aistudio/

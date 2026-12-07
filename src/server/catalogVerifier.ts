@@ -15,11 +15,20 @@
 
 export type VerifiableCategory = 'books' | 'songs' | 'movies' | 'games' | 'art';
 
+export interface VerifiedMuseumArtwork {
+  title: string;
+  artist: string;
+  year: string;
+  medium: string;
+  museum: string;
+}
+
 export interface CatalogDiscoveryResult {
   books: string[];
   songs: string[];
   games: string[];
   art: string[];
+  verifiedArtworks: VerifiedMuseumArtwork[];
 }
 
 const USER_AGENT = 'ThePageOfYou/1.1 (https://thepageofyou.com; catalog-verifier)';
@@ -341,7 +350,43 @@ function creatorsMatch(expectedRaw: string | undefined, actualRaw: string | unde
 }
 
 function stripHtmlTags(html: string): string {
-  return html.replace(/<[^>]+>/g, ' ').replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/\s+/g, ' ');
+  return html.replace(/<[^>]+>/g, ' ').replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Formats museum catalog artist strings into natural display names:
+ * - "Donovan, Erica" -> "Erica Donovan"
+ * - "Francis Sansom (British, 1815)" -> "Francis Sansom"
+ */
+function formatMuseumArtistName(raw: string): string {
+  const cleaned = stripHtmlTags(String(raw || ''))
+    .replace(/\s*\([^)]*\)\s*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+
+  // Flip "Surname, Given Name" if it is a single personal-name comma without corporate/institutional terms
+  const commaParts = cleaned.split(',');
+  if (
+    commaParts.length === 2 &&
+    !/\b(ltd|inc|co|company|studio|press|institute|museum|workshop|factory|school|group|unknown|anonymous)\b/i.test(
+      cleaned
+    )
+  ) {
+    const last = commaParts[0].trim();
+    const first = commaParts[1].trim();
+    if (first && last && first.length <= 40 && last.length <= 40) {
+      return `${first} ${last}`.replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  return cleaned;
+}
+
+function cleanMuseumTitle(raw: string): string {
+  return stripHtmlTags(String(raw || ''))
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 async function fetchJsonSafe(url: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<any | null> {
@@ -787,7 +832,42 @@ async function verifyArt(item: { title?: string; artist?: string }): Promise<boo
     }
   }
 
-  // 3. Wikipedia standalone artwork page verification
+  // 3. Victoria & Albert Museum (V&A London) & Cleveland Museum of Art Public APIs (free, no key)
+  const [vamData, cmaData] = await Promise.all([
+    fetchJsonSafe(
+      `https://api.vam.ac.uk/v2/objects/search?q=${encodeURIComponent(aicQuery)}&page_size=8`
+    ),
+    fetchJsonSafe(
+      `https://openaccess-api.clevelandart.org/api/artworks/?q=${encodeURIComponent(aicQuery)}&limit=6`
+    ),
+  ]);
+
+  const vamRecords: any[] = vamData?.records || [];
+  for (const rec of vamRecords) {
+    const recTitle = cleanMuseumTitle(String(rec?._primaryTitle || ''));
+    const rawMaker = String(rec?._primaryMaker?.name || '');
+    const formattedMaker = formatMuseumArtistName(rawMaker);
+    if (
+      recTitle &&
+      titlesMatch(title, recTitle) &&
+      (creatorsMatch(artist, rawMaker) || creatorsMatch(artist, formattedMaker))
+    ) {
+      return true;
+    }
+  }
+
+  const cmaItems: any[] = cmaData?.data || [];
+  for (const rec of cmaItems) {
+    const recTitle = cleanMuseumTitle(String(rec?.title || ''));
+    const creatorsText = Array.isArray(rec?.creators)
+      ? rec.creators.map((c: any) => formatMuseumArtistName(String(c?.description || ''))).join(' ')
+      : '';
+    if (recTitle && titlesMatch(title, recTitle) && creatorsMatch(artist, creatorsText)) {
+      return true;
+    }
+  }
+
+  // 4. Wikipedia standalone artwork page verification
   const wikiArtOk = await verifyViaWikipedia(
     title,
     artist ? `${artist} painting sculpture artwork photography` : 'painting sculpture artwork photography',
@@ -796,7 +876,7 @@ async function verifyArt(item: { title?: string; artist?: string }): Promise<boo
   );
   if (wikiArtOk) return true;
 
-  // 4. Wikipedia artist-page verification (catches famous museum works listed on an artist's page,
+  // 5. Wikipedia artist-page verification (catches famous museum works listed on an artist's page,
   // e.g. Gregor Erhart's "Saint Mary Magdalene" or Erica Baum's "Dog Ear" series)
   if (artist) {
     const artistPageOk = await verifyViaCreatorWikipediaPage(title, artist, ART_WIKI_KEYWORDS);
@@ -815,7 +895,7 @@ export async function discoverRealWorldCandidates(personName: string): Promise<C
   const clean = personName.trim();
   const cacheKey = normalizeTitle(clean);
   if (!cacheKey || cacheKey.length < 2) {
-    return { books: [], songs: [], games: [], art: [] };
+    return { books: [], songs: [], games: [], art: [], verifiedArtworks: [] };
   }
 
   const cached = discoveryCache.get(cacheKey);
@@ -823,7 +903,7 @@ export async function discoverRealWorldCandidates(personName: string): Promise<C
     return cached.result;
   }
 
-  const [books, songs, games, art] = await Promise.all([
+  const [books, songs, games, artDiscovery] = await Promise.all([
     // 1. Books (Open Library)
     (async (): Promise<string[]> => {
       const data = await fetchJsonSafe(
@@ -903,46 +983,106 @@ export async function discoverRealWorldCandidates(personName: string): Promise<C
       return out;
     })(),
 
-    // 4. Fine Art (Art Institute of Chicago + The Met Museum + Wikipedia recognized artists)
-    (async (): Promise<string[]> => {
-      const [aicData, metSearchData, wikiArtistData] = await Promise.all([
+    // 4. Fine Art (V&A Museum + Cleveland Museum of Art + Art Institute of Chicago + The Met + Wikipedia artists)
+    (async (): Promise<{ leads: string[]; verifiedArtworks: VerifiedMuseumArtwork[] }> => {
+      const [aicData, vamActorData, vamTitleData, cmaData, metArtistData, wikiArtistData] = await Promise.all([
         fetchJsonSafe(
-          `https://api.artic.edu/api/v1/artworks/search?q=${encodeURIComponent(clean)}&limit=10&fields=title,artist_title,date_display`,
+          `https://api.artic.edu/api/v1/artworks/search?q=${encodeURIComponent(clean)}&limit=10&fields=title,artist_title,date_display,medium_display`,
           DISCOVERY_TIMEOUT_MS
         ),
         fetchJsonSafe(
-          `https://collectionapi.metmuseum.org/public/collection/v1/search?hasImages=true&title=true&q=${encodeURIComponent(clean)}`,
+          `https://api.vam.ac.uk/v2/objects/search?q_actor=${encodeURIComponent(clean)}&page_size=8`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+        fetchJsonSafe(
+          `https://api.vam.ac.uk/v2/objects/search?q_object_title=${encodeURIComponent(clean)}&page_size=6`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+        fetchJsonSafe(
+          `https://openaccess-api.clevelandart.org/api/artworks/?q=${encodeURIComponent(clean)}&limit=8`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+        fetchJsonSafe(
+          `https://collectionapi.metmuseum.org/public/collection/v1/search?artistOrCulture=true&q=${encodeURIComponent(clean)}`,
           DISCOVERY_TIMEOUT_MS
         ),
         fetchJsonSafe(
           `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
             `"${clean}" (painter OR sculptor OR photographer OR printmaker OR illustrator OR "fine art" OR "visual artist" OR "contemporary artist")`
-          )}&format=json&srlimit=8&utf8=1`,
+          )}&format=json&srlimit=6&utf8=1`,
           DISCOVERY_TIMEOUT_MS
         ),
       ]);
 
-      const out: string[] = [];
-      const seen = new Set<string>();
+      const verifiedArtworks: VerifiedMuseumArtwork[] = [];
+      const seenWorks = new Set<string>();
 
+      const addVerifiedWork = (work: VerifiedMuseumArtwork) => {
+        const title = cleanMuseumTitle(work.title);
+        const artist = formatMuseumArtistName(work.artist);
+        if (!title || !artist || title.length < 2 || title.length > 140) return;
+        if (/^(unknown|anonymous|unidentified)$/i.test(artist)) return;
+        if (/^untitled$/i.test(title) && verifiedArtworks.length >= 2) return;
+        if (!hasWholeWord(title, clean) && !hasWholeWord(artist, clean)) return;
+
+        const key = `${normalizeTitle(title)}::${normalizeTitle(artist)}`;
+        if (!key || seenWorks.has(key)) return;
+        seenWorks.add(key);
+
+        verifiedArtworks.push({
+          title,
+          artist,
+          year: String(work.year || '').trim().slice(0, 32),
+          medium: cleanMuseumTitle(String(work.medium || '')).slice(0, 80),
+          museum: work.museum,
+        });
+      };
+
+      // A. Art Institute of Chicago
       const aicItems: any[] = aicData?.data || [];
       for (const item of aicItems) {
-        const t = String(item?.title || '').trim();
-        const a = String(item?.artist_title || '').trim();
-        const y = String(item?.date_display || '').trim();
-        if (!t || !a) continue;
-        if (!hasWholeWord(t, clean) && !hasWholeWord(a, clean)) continue;
-        const key = normalizeTitle(t);
-        if (!key || seen.has(key)) continue;
-        seen.add(key);
-        out.push(`"${t}" by ${a}${y ? ` (${y})` : ''} [Art Institute of Chicago]`);
-        if (out.length >= 2) break;
+        addVerifiedWork({
+          title: String(item?.title || ''),
+          artist: String(item?.artist_title || ''),
+          year: String(item?.date_display || ''),
+          medium: String(item?.medium_display || ''),
+          museum: 'Art Institute of Chicago',
+        });
       }
 
-      // Check top Met Museum titled artworks (requiring a named artist avoids unlabeled botanical/decorative items)
-      if (out.length < 2) {
-        const metIds: number[] = Array.isArray(metSearchData?.objectIDs)
-          ? metSearchData.objectIDs.slice(0, 4)
+      // B. Victoria & Albert Museum (artists first, then titled works)
+      const vamRecords: any[] = [...(vamActorData?.records || []), ...(vamTitleData?.records || [])];
+      for (const rec of vamRecords) {
+        addVerifiedWork({
+          title: String(rec?._primaryTitle || ''),
+          artist: String(rec?._primaryMaker?.name || ''),
+          year: String(rec?._primaryDate || ''),
+          medium: String(rec?.objectType || ''),
+          museum: 'Victoria and Albert Museum, London',
+        });
+      }
+
+      // C. Cleveland Museum of Art
+      const cmaItems: any[] = cmaData?.data || [];
+      for (const item of cmaItems) {
+        const creatorsList: string[] = Array.isArray(item?.creators)
+          ? item.creators.map((c: any) => String(c?.description || '')).filter(Boolean)
+          : [];
+        const matchedCreator =
+          creatorsList.find((c) => hasWholeWord(c, clean)) || creatorsList[0] || '';
+        addVerifiedWork({
+          title: String(item?.title || ''),
+          artist: matchedCreator,
+          year: String(item?.creation_date || ''),
+          medium: String(item?.technique || ''),
+          museum: 'Cleveland Museum of Art',
+        });
+      }
+
+      // D. The Met Museum (artist matches, only if we still want more)
+      if (verifiedArtworks.length < 3) {
+        const metIds: number[] = Array.isArray(metArtistData?.objectIDs)
+          ? metArtistData.objectIDs.slice(0, 4)
           : [];
         if (metIds.length > 0) {
           const metObjects = await Promise.all(
@@ -951,62 +1091,67 @@ export async function discoverRealWorldCandidates(personName: string): Promise<C
             )
           );
           for (const obj of metObjects) {
-            const t = String(obj?.title || '').trim();
-            const a = String(obj?.artistDisplayName || '').trim();
-            const y = String(obj?.objectDate || '').trim();
-            if (!t || !a) continue;
-            if (!hasWholeWord(t, clean) && !hasWholeWord(a, clean)) continue;
-            const key = normalizeTitle(t);
-            if (!key || seen.has(key)) continue;
-            seen.add(key);
-            out.push(`"${t}" by ${a}${y ? ` (${y})` : ''} [The Met]`);
-            if (out.length >= 2) break;
+            addVerifiedWork({
+              title: String(obj?.title || ''),
+              artist: String(obj?.artistDisplayName || ''),
+              year: String(obj?.objectDate || ''),
+              medium: String(obj?.medium || ''),
+              museum: 'The Metropolitan Museum of Art',
+            });
           }
         }
       }
 
-      const artistHits: any[] = wikiArtistData?.query?.search || [];
-      const matchingArtists: { title: string; snippet: string }[] = [];
-      for (const hit of artistHits) {
-        const hitTitle = String(hit?.title || '').trim();
-        const snippet = stripHtmlTags(String(hit?.snippet || '')).trim();
-        if (!hitTitle || !hasWholeWord(hitTitle, clean)) continue;
-        const combined = `${hitTitle.toLowerCase()} ${snippet.toLowerCase()}`;
-        if (!ART_WIKI_KEYWORDS.some((kw) => combined.includes(kw))) continue;
-        const key = normalizeTitle(hitTitle);
-        if (!key || seen.has(key)) continue;
-        seen.add(key);
-        matchingArtists.push({ title: hitTitle, snippet });
-        if (matchingArtists.length >= 2) break;
-      }
+      // Rank museum works: prefer artist-name matches and crisp titles over long botanical/ensemble titles
+      verifiedArtworks.sort((a, b) => {
+        const score = (w: VerifiedMuseumArtwork) => {
+          let s = 0;
+          if (hasWholeWord(w.artist, clean)) s += 4;
+          if (w.title.length <= 65) s += 2;
+          if (!/^untitled$/i.test(w.title)) s += 1;
+          if (w.year) s += 1;
+          return s;
+        };
+        return score(b) - score(a);
+      });
 
-      // Enrich top Wikipedia artist leads with short extract snippets mentioning specific works/series
-      if (matchingArtists.length > 0 && out.length < 3) {
-        const extracts = await Promise.all(
-          matchingArtists.map((a) => fetchWikipediaExtract(a.title, 1400, 2200))
+      const cappedWorks = verifiedArtworks.slice(0, 6);
+      const leads: string[] = cappedWorks
+        .slice(0, 3)
+        .map(
+          (w) =>
+            `"${w.title}" by ${w.artist}${w.year ? ` (${w.year})` : ''}${w.medium ? `, ${w.medium}` : ''} [${w.museum}]`
         );
-        for (let i = 0; i < matchingArtists.length && out.length < 3; i++) {
-          const artistHit = matchingArtists[i];
-          const extractText = extracts[i]?.extract || '';
-          const quotedWorks = Array.from(extractText.matchAll(/["“]([A-Z][^"”\n]{2,55})["”]/g))
-            .map((m) => m[1].trim())
-            .filter((w) => w.length >= 3 && !w.toLowerCase().includes(artistHit.title.toLowerCase()))
-            .slice(0, 2);
-          if (quotedWorks.length > 0) {
-            out.push(
-              `Artist: ${artistHit.title} (notable works: ${quotedWorks.map((w) => `"${w}"`).join(', ')})`
-            );
-          } else {
-            out.push(`Artist: ${artistHit.title} — ${artistHit.snippet.slice(0, 110)}`);
-          }
+
+      // E. Wikipedia recognized artists as supplemental leads if museum works < 2
+      if (leads.length < 2) {
+        const artistHits: any[] = wikiArtistData?.query?.search || [];
+        const seenArtists = new Set<string>();
+        for (const hit of artistHits) {
+          const hitTitle = String(hit?.title || '').trim();
+          const snippet = stripHtmlTags(String(hit?.snippet || '')).trim();
+          if (!hitTitle || !hasWholeWord(hitTitle, clean)) continue;
+          const combined = `${hitTitle.toLowerCase()} ${snippet.toLowerCase()}`;
+          if (!ART_WIKI_KEYWORDS.some((kw) => combined.includes(kw))) continue;
+          const key = normalizeTitle(hitTitle);
+          if (!key || seenArtists.has(key)) continue;
+          seenArtists.add(key);
+          leads.push(`Artist: ${hitTitle} — ${snippet.slice(0, 110)}`);
+          if (leads.length >= 3) break;
         }
       }
 
-      return out;
+      return { leads, verifiedArtworks: cappedWorks };
     })(),
   ]);
 
-  const result: CatalogDiscoveryResult = { books, songs, games, art };
+  const result: CatalogDiscoveryResult = {
+    books,
+    songs,
+    games,
+    art: artDiscovery.leads,
+    verifiedArtworks: artDiscovery.verifiedArtworks,
+  };
 
   if (discoveryCache.size >= 1500) {
     const oldestKey = discoveryCache.keys().next().value;
