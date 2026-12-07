@@ -15,7 +15,12 @@ export const CookieBanner: React.FC<CookieBannerProps> = ({
   const [isVisible, setIsVisible] = useState(false);
 
   useEffect(() => {
-    const consent = localStorage.getItem('privacy_consent');
+    let consent: string | null = null;
+    try {
+      consent = localStorage.getItem('privacy_consent');
+    } catch {
+      consent = null;
+    }
     if (consent === 'essential') {
       (window as unknown as Record<string, boolean>)['ga-disable-G-J6Z2KSYKN5'] = true;
     }
@@ -27,8 +32,12 @@ export const CookieBanner: React.FC<CookieBannerProps> = ({
   }, [forceShow]);
 
   const handleConsent = (level: 'accepted' | 'essential') => {
-    localStorage.setItem('privacy_consent', level);
-    localStorage.setItem('privacy_consent_date', new Date().toISOString());
+    try {
+      localStorage.setItem('privacy_consent', level);
+      localStorage.setItem('privacy_consent_date', new Date().toISOString());
+    } catch {
+      // Ignore storage errors in restricted browsing contexts
+    }
     const win = window as unknown as Record<string, any>;
     if (level === 'essential') {
       win['ga-disable-G-J6Z2KSYKN5'] = true;

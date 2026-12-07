@@ -54,6 +54,15 @@ function renderSsrNav(activePath: string): string {
     .join('')}</nav>`;
 }
 
+function safeJsonForScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 function applySeoHead(templateHtml: string, meta: PageSeoMeta, jsonLd: Record<string, any>): string {
   const safeTitle = escapeHtml(meta.title);
   const safeDesc = escapeHtml(meta.description);
@@ -64,69 +73,69 @@ function applySeoHead(templateHtml: string, meta: PageSeoMeta, jsonLd: Record<st
 
   let html = templateHtml;
 
-  html = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`);
+  html = html.replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${safeTitle}</title>`);
   html = html.replace(
     /<meta\s+name="description"[\s\S]*?\/?>/i,
-    `<meta name="description" content="${safeDesc}" />`
+    () => `<meta name="description" content="${safeDesc}" />`
   );
   html = html.replace(
     /<meta\s+name="robots"[\s\S]*?\/?>/i,
-    `<meta name="robots" content="${safeRobots}" />`
+    () => `<meta name="robots" content="${safeRobots}" />`
   );
   html = html.replace(
     /<link\s+rel="canonical"[\s\S]*?\/?>/i,
-    `<link rel="canonical" href="${safeCanonical}" />`
+    () => `<link rel="canonical" href="${safeCanonical}" />`
   );
 
   html = html.replace(
     /<meta\s+property="og:url"[\s\S]*?\/?>/i,
-    `<meta property="og:url" content="${safeCanonical}" />`
+    () => `<meta property="og:url" content="${safeCanonical}" />`
   );
   html = html.replace(
     /<meta\s+property="og:title"[\s\S]*?\/?>/i,
-    `<meta property="og:title" content="${safeTitle}" />`
+    () => `<meta property="og:title" content="${safeTitle}" />`
   );
   html = html.replace(
     /<meta\s+property="og:description"[\s\S]*?\/?>/i,
-    `<meta property="og:description" content="${safeDesc}" />`
+    () => `<meta property="og:description" content="${safeDesc}" />`
   );
   html = html.replace(
     /<meta\s+property="og:image"\s+content="[^"]*"\s*\/?>/i,
-    `<meta property="og:image" content="${safeOgImage}" />`
+    () => `<meta property="og:image" content="${safeOgImage}" />`
   );
   html = html.replace(
     /<meta\s+property="og:image:type"\s+content="[^"]*"\s*\/?>/i,
-    `<meta property="og:image:type" content="image/png" />`
+    () => `<meta property="og:image:type" content="image/png" />`
   );
   html = html.replace(
     /<meta\s+property="og:image:alt"\s+content="[^"]*"\s*\/?>/i,
-    `<meta property="og:image:alt" content="${safeOgAlt}" />`
+    () => `<meta property="og:image:alt" content="${safeOgAlt}" />`
   );
 
   html = html.replace(
     /<meta\s+name="twitter:title"[\s\S]*?\/?>/i,
-    `<meta name="twitter:title" content="${safeTitle}" />`
+    () => `<meta name="twitter:title" content="${safeTitle}" />`
   );
   html = html.replace(
     /<meta\s+name="twitter:description"[\s\S]*?\/?>/i,
-    `<meta name="twitter:description" content="${safeDesc}" />`
+    () => `<meta name="twitter:description" content="${safeDesc}" />`
   );
   html = html.replace(
     /<meta\s+name="twitter:image"\s+content="[^"]*"\s*\/?>/i,
-    `<meta name="twitter:image" content="${safeOgImage}" />`
+    () => `<meta name="twitter:image" content="${safeOgImage}" />`
   );
   html = html.replace(
     /<meta\s+name="twitter:image:alt"\s+content="[^"]*"\s*\/?>/i,
-    `<meta name="twitter:image:alt" content="${safeOgAlt}" />`
+    () => `<meta name="twitter:image:alt" content="${safeOgAlt}" />`
   );
 
   // Replace the single JSON-LD script block cleanly (no duplicate schemas)
-  const serializedSchema = JSON.stringify(jsonLd).replace(/</g, '\\u003c');
+  const serializedSchema = safeJsonForScript(jsonLd);
   const jsonLdTag = `<script type="application/ld+json" id="seo-json-ld">${serializedSchema}</script>`;
   if (/<script[^>]*id="seo-json-ld"[^>]*>[\s\S]*?<\/script>/i.test(html)) {
-    html = html.replace(/<script[^>]*id="seo-json-ld"[^>]*>[\s\S]*?<\/script>/i, jsonLdTag);
+    html = html.replace(/<script[^>]*id="seo-json-ld"[^>]*>[\s\S]*?<\/script>/i, () => jsonLdTag);
   } else {
-    html = html.replace('</head>', `${jsonLdTag}\n</head>`);
+    html = html.replace('</head>', () => `${jsonLdTag}\n</head>`);
   }
 
   return html;
@@ -220,7 +229,7 @@ export function renderHomeHtml(templateHtml: string): string {
     </div>`;
 
   let html = applySeoHead(templateHtml, meta, jsonLd);
-  html = html.replace('<div id="root"></div>', `<div id="root">${ssrBody}</div>`);
+  html = html.replace('<div id="root"></div>', () => `<div id="root">${ssrBody}</div>`);
   return html;
 }
 
@@ -297,7 +306,7 @@ export function renderDirectoryHtml(templateHtml: string): string {
     </div>`;
 
   let html = applySeoHead(templateHtml, meta, jsonLd);
-  html = html.replace('<div id="root"></div>', `<div id="root">${ssrBody}</div>`);
+  html = html.replace('<div id="root"></div>', () => `<div id="root">${ssrBody}</div>`);
   return html;
 }
 
@@ -524,18 +533,18 @@ export function renderNameHtml(
   // Inject preloaded state ONLY when resolved — uncached names trigger a client lookup instead of showing an empty page!
   const preloadScript = isResolved
     ? `<script>
-        window.__PRELOADED_NAME_DATA__ = ${JSON.stringify(nameData).replace(/</g, '\\u003c')};
-        window.__PRELOADED_NAME__ = ${JSON.stringify(displayName).replace(/</g, '\\u003c')};
+        window.__PRELOADED_NAME_DATA__ = ${safeJsonForScript(nameData)};
+        window.__PRELOADED_NAME__ = ${safeJsonForScript(displayName)};
         window.__PRELOADED_RESOLVED__ = true;
       </script>`
     : `<script>
-        window.__PRELOADED_NAME__ = ${JSON.stringify(displayName).replace(/</g, '\\u003c')};
+        window.__PRELOADED_NAME__ = ${safeJsonForScript(displayName)};
         window.__PRELOADED_RESOLVED__ = false;
       </script>`;
 
   let html = applySeoHead(templateHtml, meta, jsonLd);
-  html = html.replace('</head>', `${preloadScript}\n</head>`);
-  html = html.replace('<div id="root"></div>', `<div id="root">${ssrBody}</div>`);
+  html = html.replace('</head>', () => `${preloadScript}\n</head>`);
+  html = html.replace('<div id="root"></div>', () => `<div id="root">${ssrBody}</div>`);
   return html;
 }
 
@@ -619,7 +628,7 @@ export function renderSongsHubHtml(templateHtml: string): string {
     </div>`;
 
   let html = applySeoHead(templateHtml, meta, jsonLd);
-  html = html.replace('<div id="root"></div>', `<div id="root">${ssrBody}</div>`);
+  html = html.replace('<div id="root"></div>', () => `<div id="root">${ssrBody}</div>`);
   return html;
 }
 
@@ -706,7 +715,7 @@ export function renderAcrosticHubHtml(templateHtml: string): string {
     </div>`;
 
   let html = applySeoHead(templateHtml, meta, jsonLd);
-  html = html.replace('<div id="root"></div>', `<div id="root">${ssrBody}</div>`);
+  html = html.replace('<div id="root"></div>', () => `<div id="root">${ssrBody}</div>`);
   return html;
 }
 
@@ -873,6 +882,6 @@ export function renderMediaHubHtml(
     </div>`;
 
   let html = applySeoHead(templateHtml, cfg.meta, jsonLd);
-  html = html.replace('<div id="root"></div>', `<div id="root">${ssrBody}</div>`);
+  html = html.replace('<div id="root"></div>', () => `<div id="root">${ssrBody}</div>`);
   return html;
 }

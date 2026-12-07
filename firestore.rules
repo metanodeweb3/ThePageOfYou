@@ -48,10 +48,18 @@ service cloud.firestore {
                     && request.resource.data.name == resource.data.name
                     && request.resource.data.data is map
                     && request.resource.data.data.keys().hasOnly(['name', 'meaning', 'origin', 'adjectives', 'acrostic', 'books', 'songs', 'movies', 'games', 'art', 'source'])
-                    && request.resource.data.data.meaning == resource.data.data.meaning
-                    && request.resource.data.data.origin == resource.data.data.origin
+                    && request.resource.data.data.meaning is string
+                    && request.resource.data.data.meaning.size() >= 3
+                    && request.resource.data.data.meaning.size() <= 300
                     && request.resource.data.schemaVersion is int
                     && request.resource.data.schemaVersion >= resource.data.schemaVersion
+                    && (
+                      request.resource.data.schemaVersion > resource.data.schemaVersion
+                      || (
+                        request.resource.data.data.meaning == resource.data.data.meaning
+                        && request.resource.data.data.origin == resource.data.data.origin
+                      )
+                    )
                     && request.resource.data.keys().hasOnly(['name', 'data', 'searchCount', 'lastSearchedAt', 'createdAt', 'schemaVersion']);
       allow delete: if false;
     }

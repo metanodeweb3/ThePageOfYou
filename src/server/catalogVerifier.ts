@@ -150,6 +150,17 @@ const ART_WIKI_KEYWORDS = [
   'gallery',
   'painted by',
   'artist',
+  'visual artist',
+  'contemporary artist',
+  'conceptual artist',
+  'photographer',
+  'photography',
+  'printmaker',
+  'illustrator',
+  'ceramicist',
+  'collage',
+  'textile',
+  'mixed media',
   'portrait',
   'etching',
   'lithograph',
@@ -162,6 +173,10 @@ const ART_WIKI_KEYWORDS = [
   'masterpiece',
   'exhibition',
   'biennale',
+  'tate',
+  'moma',
+  'guggenheim',
+  'metropolitan museum',
 ];
 
 // Lightweight sequential queue for MusicBrainz (strict 1 req/sec rate limit)
@@ -427,6 +442,51 @@ async function verifyViaWikipedia(
 }
 
 /**
+ * Fetches plain-text Wikipedia article extract (following redirects) for reliable
+ * creator-page verification when a work title isn't inside a tiny 20-word search snippet.
+ */
+async function fetchWikipediaExtract(
+  pageTitle: string,
+  maxChars = 6000,
+  timeoutMs = FETCH_TIMEOUT_MS
+): Promise<{ title: string; extract: string } | null> {
+  const cleanTitle = pageTitle.trim();
+  if (!cleanTitle) return null;
+
+  const url = `https://en.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(
+    cleanTitle
+  )}&prop=extracts&explaintext=1&exchars=${maxChars}&redirects=1&format=json&utf8=1`;
+  const data = await fetchJsonSafe(url, timeoutMs);
+  const pages = data?.query?.pages;
+  if (!pages || typeof pages !== 'object') return null;
+
+  const firstPage: any = Object.values(pages)[0];
+  if (!firstPage || firstPage.missing !== undefined) return null;
+
+  const resolvedTitle = String(firstPage.title || cleanTitle);
+  const extract = String(firstPage.extract || '');
+  if (!extract) return null;
+
+  return { title: resolvedTitle, extract };
+}
+
+function textMatchesWorkTokens(text: string, workTitle: string): boolean {
+  const workTokens = getSignificantTokens(normalizeTitle(workTitle));
+  if (workTokens.length === 0) return false;
+  const normText = stripDiacritics(text).toLowerCase();
+
+  // Check exact normalized phrase first for short titles
+  const normWork = normalizeTitle(workTitle);
+  if (normWork.length >= 3 && hasWholeWord(normText, normWork)) {
+    return true;
+  }
+
+  const matchedCount = workTokens.filter((t) => hasWholeWord(normText, t)).length;
+  const minNeeded = workTokens.length === 1 ? 1 : Math.ceil(workTokens.length * 0.65);
+  return matchedCount >= minNeeded;
+}
+
+/**
  * Verifies a work mentioned inside a verified creator's Wikipedia article
  * (critical for museum fine art & album tracks that don't have standalone articles).
  */
@@ -443,27 +503,48 @@ async function verifyViaCreatorWikipediaPage(
   )}&format=json&srlimit=6&utf8=1`;
   const data = await fetchJsonSafe(url);
   const results: any[] = data?.query?.search || [];
-  if (!Array.isArray(results) || results.length === 0) return false;
 
-  const workTokens = getSignificantTokens(normalizeTitle(workTitle));
-  if (workTokens.length === 0) return false;
+  const checkedTitles = new Set<string>();
 
-  for (const hit of results) {
-    const hitTitle = String(hit?.title || '');
-    const snippet = stripHtmlTags(String(hit?.snippet || '')).toLowerCase();
-    const normSnippet = stripDiacritics(snippet);
+  if (Array.isArray(results) && results.length > 0) {
+    for (const hit of results) {
+      const hitTitle = String(hit?.title || '');
+      if (!hitTitle) continue;
 
-    // Article title must match the creator (e.g., "Gregor Erhart", "Gregor Schneider")
-    if (!creatorsMatch(creator, hitTitle) && !titlesMatch(creator, hitTitle)) continue;
+      // Article title must match the creator (e.g., "Gregor Erhart", "Erica Baum")
+      if (!creatorsMatch(creator, hitTitle) && !titlesMatch(creator, hitTitle)) continue;
 
-    // Snippet must confirm the artwork/song tokens appear on that creator's page
-    const matchedWorkTokens = workTokens.filter((t) => normSnippet.includes(t)).length;
-    const minNeeded = workTokens.length === 1 ? 1 : Math.ceil(workTokens.length * 0.6);
-    if (matchedWorkTokens < minNeeded) continue;
+      checkedTitles.add(hitTitle.toLowerCase());
+      const snippet = stripHtmlTags(String(hit?.snippet || ''));
 
-    // Confirm creator's Wikipedia summary is genuinely in the expected creative domain
-    const summaryOk = await verifyViaWikipediaSummary(hitTitle, requiredKeywords);
-    if (summaryOk) return true;
+      // Fast path: snippet itself already confirms the work tokens
+      if (textMatchesWorkTokens(snippet, workTitle)) {
+        const summaryOk = await verifyViaWikipediaSummary(hitTitle, requiredKeywords);
+        if (summaryOk) return true;
+      }
+
+      // Deeper path: fetch full article extract (works lists often sit below the search snippet)
+      const article = await fetchWikipediaExtract(hitTitle, 6000);
+      if (article) {
+        const lowerExtract = `${article.title.toLowerCase()} ${article.extract.toLowerCase()}`;
+        const hasKeyword = requiredKeywords.some((kw) => lowerExtract.includes(kw));
+        if (hasKeyword && textMatchesWorkTokens(article.extract, workTitle)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // Direct creator-page lookup fallback (handles punctuation/subtitle differences in work title)
+  if (!checkedTitles.has(creator.trim().toLowerCase())) {
+    const directArticle = await fetchWikipediaExtract(creator, 6000);
+    if (directArticle && (creatorsMatch(creator, directArticle.title) || titlesMatch(creator, directArticle.title))) {
+      const lowerExtract = `${directArticle.title.toLowerCase()} ${directArticle.extract.toLowerCase()}`;
+      const hasKeyword = requiredKeywords.some((kw) => lowerExtract.includes(kw));
+      if (hasKeyword && textMatchesWorkTokens(directArticle.extract, workTitle)) {
+        return true;
+      }
+    }
   }
 
   return false;
@@ -654,14 +735,32 @@ async function verifyArt(item: { title?: string; artist?: string }): Promise<boo
   if (!title) return false;
 
   // 1. The Metropolitan Museum of Art Public API (free, ~490,000 museum works)
+  // Prefer title-targeted search first so relevant objects aren't buried past unsorted IDs
   const metQuery = artist ? `${title} ${artist}` : title;
-  const metSearch = await fetchJsonSafe(
-    `https://collectionapi.metmuseum.org/public/collection/v1/search?q=${encodeURIComponent(metQuery)}`
-  );
-  const metIds: number[] = Array.isArray(metSearch?.objectIDs) ? metSearch.objectIDs.slice(0, 3) : [];
-  if (metIds.length > 0) {
+  const [metTitleSearch, metGeneralSearch] = await Promise.all([
+    fetchJsonSafe(
+      `https://collectionapi.metmuseum.org/public/collection/v1/search?title=true&q=${encodeURIComponent(title)}`
+    ),
+    artist
+      ? fetchJsonSafe(
+          `https://collectionapi.metmuseum.org/public/collection/v1/search?q=${encodeURIComponent(metQuery)}`
+        )
+      : Promise.resolve(null),
+  ]);
+
+  const metIdSet = new Set<number>();
+  const titleIds: number[] = Array.isArray(metTitleSearch?.objectIDs) ? metTitleSearch.objectIDs.slice(0, 5) : [];
+  const generalIds: number[] = Array.isArray(metGeneralSearch?.objectIDs)
+    ? metGeneralSearch.objectIDs.slice(0, 5)
+    : [];
+  for (const id of [...titleIds, ...generalIds]) {
+    if (metIdSet.size >= 8) break;
+    metIdSet.add(id);
+  }
+
+  if (metIdSet.size > 0) {
     const metObjects = await Promise.all(
-      metIds.map((id) =>
+      Array.from(metIdSet).map((id) =>
         fetchJsonSafe(`https://collectionapi.metmuseum.org/public/collection/v1/objects/${id}`, 3500)
       )
     );
@@ -679,7 +778,7 @@ async function verifyArt(item: { title?: string; artist?: string }): Promise<boo
   // 2. Art Institute of Chicago Public API (free, authoritative museum catalog)
   const aicQuery = artist ? `${title} ${artist}` : title;
   const aicData = await fetchJsonSafe(
-    `https://api.artic.edu/api/v1/artworks/search?q=${encodeURIComponent(aicQuery)}&limit=6&fields=title,artist_title`
+    `https://api.artic.edu/api/v1/artworks/search?q=${encodeURIComponent(aicQuery)}&limit=10&fields=title,artist_title`
   );
   const aicItems: any[] = aicData?.data || [];
   for (const artItem of aicItems) {
@@ -691,14 +790,14 @@ async function verifyArt(item: { title?: string; artist?: string }): Promise<boo
   // 3. Wikipedia standalone artwork page verification
   const wikiArtOk = await verifyViaWikipedia(
     title,
-    artist ? `${artist} painting sculpture artwork` : 'painting sculpture artwork',
+    artist ? `${artist} painting sculpture artwork photography` : 'painting sculpture artwork photography',
     ART_WIKI_KEYWORDS,
     artist
   );
   if (wikiArtOk) return true;
 
   // 4. Wikipedia artist-page verification (catches famous museum works listed on an artist's page,
-  // e.g. Gregor Erhart's "Saint Mary Magdalene" or Gregor Schneider's "Haus u r")
+  // e.g. Gregor Erhart's "Saint Mary Magdalene" or Erica Baum's "Dog Ear" series)
   if (artist) {
     const artistPageOk = await verifyViaCreatorWikipediaPage(title, artist, ART_WIKI_KEYWORDS);
     if (artistPageOk) return true;
@@ -804,17 +903,21 @@ export async function discoverRealWorldCandidates(personName: string): Promise<C
       return out;
     })(),
 
-    // 4. Fine Art (Art Institute of Chicago + Wikipedia recognized painters/sculptors)
+    // 4. Fine Art (Art Institute of Chicago + The Met Museum + Wikipedia recognized artists)
     (async (): Promise<string[]> => {
-      const [aicData, wikiArtistData] = await Promise.all([
+      const [aicData, metSearchData, wikiArtistData] = await Promise.all([
         fetchJsonSafe(
-          `https://api.artic.edu/api/v1/artworks/search?q=${encodeURIComponent(clean)}&limit=6&fields=title,artist_title,date_display`,
+          `https://api.artic.edu/api/v1/artworks/search?q=${encodeURIComponent(clean)}&limit=10&fields=title,artist_title,date_display`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+        fetchJsonSafe(
+          `https://collectionapi.metmuseum.org/public/collection/v1/search?hasImages=true&title=true&q=${encodeURIComponent(clean)}`,
           DISCOVERY_TIMEOUT_MS
         ),
         fetchJsonSafe(
           `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
-            `"${clean}" (painter OR sculptor OR "fine art" OR "visual artist")`
-          )}&format=json&srlimit=6&utf8=1`,
+            `"${clean}" (painter OR sculptor OR photographer OR printmaker OR illustrator OR "fine art" OR "visual artist" OR "contemporary artist")`
+          )}&format=json&srlimit=8&utf8=1`,
           DISCOVERY_TIMEOUT_MS
         ),
       ]);
@@ -836,7 +939,34 @@ export async function discoverRealWorldCandidates(personName: string): Promise<C
         if (out.length >= 2) break;
       }
 
+      // Check top Met Museum titled artworks (requiring a named artist avoids unlabeled botanical/decorative items)
+      if (out.length < 2) {
+        const metIds: number[] = Array.isArray(metSearchData?.objectIDs)
+          ? metSearchData.objectIDs.slice(0, 4)
+          : [];
+        if (metIds.length > 0) {
+          const metObjects = await Promise.all(
+            metIds.map((id) =>
+              fetchJsonSafe(`https://collectionapi.metmuseum.org/public/collection/v1/objects/${id}`, 2500)
+            )
+          );
+          for (const obj of metObjects) {
+            const t = String(obj?.title || '').trim();
+            const a = String(obj?.artistDisplayName || '').trim();
+            const y = String(obj?.objectDate || '').trim();
+            if (!t || !a) continue;
+            if (!hasWholeWord(t, clean) && !hasWholeWord(a, clean)) continue;
+            const key = normalizeTitle(t);
+            if (!key || seen.has(key)) continue;
+            seen.add(key);
+            out.push(`"${t}" by ${a}${y ? ` (${y})` : ''} [The Met]`);
+            if (out.length >= 2) break;
+          }
+        }
+      }
+
       const artistHits: any[] = wikiArtistData?.query?.search || [];
+      const matchingArtists: { title: string; snippet: string }[] = [];
       for (const hit of artistHits) {
         const hitTitle = String(hit?.title || '').trim();
         const snippet = stripHtmlTags(String(hit?.snippet || '')).trim();
@@ -846,8 +976,30 @@ export async function discoverRealWorldCandidates(personName: string): Promise<C
         const key = normalizeTitle(hitTitle);
         if (!key || seen.has(key)) continue;
         seen.add(key);
-        out.push(`Artist: ${hitTitle} — ${snippet.slice(0, 110)}`);
-        if (out.length >= 3) break;
+        matchingArtists.push({ title: hitTitle, snippet });
+        if (matchingArtists.length >= 2) break;
+      }
+
+      // Enrich top Wikipedia artist leads with short extract snippets mentioning specific works/series
+      if (matchingArtists.length > 0 && out.length < 3) {
+        const extracts = await Promise.all(
+          matchingArtists.map((a) => fetchWikipediaExtract(a.title, 1400, 2200))
+        );
+        for (let i = 0; i < matchingArtists.length && out.length < 3; i++) {
+          const artistHit = matchingArtists[i];
+          const extractText = extracts[i]?.extract || '';
+          const quotedWorks = Array.from(extractText.matchAll(/["“]([A-Z][^"”\n]{2,55})["”]/g))
+            .map((m) => m[1].trim())
+            .filter((w) => w.length >= 3 && !w.toLowerCase().includes(artistHit.title.toLowerCase()))
+            .slice(0, 2);
+          if (quotedWorks.length > 0) {
+            out.push(
+              `Artist: ${artistHit.title} (notable works: ${quotedWorks.map((w) => `"${w}"`).join(', ')})`
+            );
+          } else {
+            out.push(`Artist: ${artistHit.title} — ${artistHit.snippet.slice(0, 110)}`);
+          }
+        }
       }
 
       return out;

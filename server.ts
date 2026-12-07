@@ -40,7 +40,7 @@ const CURRENT_SCHEMA_VERSION = 5;
 
 const app = express();
 app.disable('x-powered-by');
-app.set('trust proxy', true);
+app.set('trust proxy', 1);
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
 app.use(compression());
@@ -158,11 +158,8 @@ function isAllowedApiOrigin(req: express.Request): boolean {
 }
 
 function getClientIp(req: express.Request): string {
-  return (
-    ((req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || 'unknown')
-      .split(',')[0]
-      .trim()
-  );
+  const ip = (req.ip || req.socket.remoteAddress || 'unknown').trim();
+  return ip || 'unknown';
 }
 
 function checkRateLimit(
@@ -923,7 +920,15 @@ app.post('/api/enrich-category', async (req, res) => {
     return res.status(503).json({ error: 'AI discovery engine not available', items: [] });
   }
 
-  const existingTitlesList = Array.isArray(existingTitles) ? existingTitles.slice(0, 25).join(', ') : '';
+  const existingTitlesList = Array.isArray(existingTitles)
+    ? existingTitles
+        .slice(0, 25)
+        .filter((t): t is string => typeof t === 'string')
+        .map((t) => t.replace(/[\r\n\t\[\]]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 100))
+        .filter(Boolean)
+        .join(', ')
+        .slice(0, 1200)
+    : '';
 
   let categoryInstruction = '';
   let responseSchema: any = null;
@@ -1279,16 +1284,21 @@ async function startServer() {
   }
 
   // Canonical 301 redirect for any trailing slash on GET routes (e.g. /names/ -> /names, /name/eleanor/ -> /name/eleanor)
+  // Always collapse leading slashes so crafted URLs like //evil.com/ can never become protocol-relative external redirects.
   app.use((req, res, next) => {
     if (req.method === 'GET' && req.path.length > 1 && req.path.endsWith('/')) {
-      const stripped = req.path.replace(/\/+$/, '');
-      const nameMatch = stripped.match(/^\/name\/([^/]+)$/i);
+      const safePath = '/' + req.path.replace(/\/+$/, '').replace(/^\/+/, '');
+      const nameMatch = safePath.match(/^\/name\/([^/]+)$/i);
       if (nameMatch && nameMatch[1]) {
         const decoded = safeDecodeURIComponent(nameMatch[1]).trim();
-        return res.redirect(301, decoded ? `/name/${getNameSlug(decoded)}` : '/names');
+        if (decoded && isValidNameInput(decoded).valid) {
+          return res.redirect(301, `/name/${getNameSlug(decoded)}`);
+        }
+        return res.redirect(301, '/names');
       }
-      const query = req.originalUrl.slice(req.path.length);
-      return res.redirect(301, `${stripped}${query}`);
+      const queryIndex = req.originalUrl.indexOf('?');
+      const query = queryIndex >= 0 ? req.originalUrl.slice(queryIndex) : '';
+      return res.redirect(301, `${safePath}${query}`);
     }
     return next();
   });
@@ -1388,6 +1398,13 @@ async function startServer() {
       const decodedName = safeDecodeURIComponent(rawParam).trim();
       if (!decodedName) {
         return res.redirect(301, '/names');
+      }
+      if (!isValidNameInput(decodedName).valid) {
+        const templateHtml = await loadTemplateHtml(req.originalUrl);
+        res.status(404);
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        return res.send(renderHomeHtml(templateHtml));
       }
       const canonicalSlug = getNameSlug(decodedName);
 

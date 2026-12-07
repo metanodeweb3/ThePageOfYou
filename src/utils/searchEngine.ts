@@ -150,19 +150,6 @@ export function findFallbackName(query: string): PersonNameData {
     };
   }
 
-  // 2. High-confidence minor typo check for curated names (Levenshtein = 1 on longer names)
-  if (normalized.length >= 5) {
-    for (const [key, val] of Object.entries(POPULAR_NAMES_DATA)) {
-      const keyNorm = normalizeText(key);
-      if (levenshteinDistance(normalized, keyNorm) === 1) {
-        return {
-          ...val,
-          name: clean,
-        };
-      }
-    }
-  }
-
   // 3. Dynamic fallback acrostic generation for custom name
   return generateDynamicNameData(clean);
 }
@@ -173,8 +160,9 @@ export function findFallbackName(query: string): PersonNameData {
 export function generateDynamicNameData(name: string): PersonNameData {
   const clean = name.trim();
   const normalized = normalizeText(clean);
+  const letterChars = normalized.replace(/[^a-z]/g, '') || 'friend';
 
-  const acrostic: PersonNameData['acrostic'] = clean.split('').map((char, index) => {
+  const acrostic: PersonNameData['acrostic'] = letterChars.split('').map((char, index) => {
     const uppercase = char.toUpperCase();
     const linesMap: Record<string, string[]> = {
       A: ['Always radiating warmth and creative vision', 'Artistic soul expressing pure authenticity', 'Authentic spirit inspiring everyone around'],
