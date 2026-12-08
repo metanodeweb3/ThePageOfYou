@@ -15,6 +15,36 @@
 
 export type VerifiableCategory = 'books' | 'songs' | 'movies' | 'games' | 'art';
 
+export interface VerifiedBookLead {
+  title: string;
+  author: string;
+  year: string;
+  note: string;
+  source: string;
+}
+
+export interface VerifiedSongLead {
+  title: string;
+  artist: string;
+  album: string;
+  source: string;
+}
+
+export interface VerifiedMovieLead {
+  title: string;
+  year: string;
+  note: string;
+  source: string;
+}
+
+export interface VerifiedGameLead {
+  title: string;
+  year: string;
+  character?: string;
+  note: string;
+  source: string;
+}
+
 export interface VerifiedMuseumArtwork {
   title: string;
   artist: string;
@@ -26,8 +56,13 @@ export interface VerifiedMuseumArtwork {
 export interface CatalogDiscoveryResult {
   books: string[];
   songs: string[];
+  movies: string[];
   games: string[];
   art: string[];
+  verifiedBooks: VerifiedBookLead[];
+  verifiedSongs: VerifiedSongLead[];
+  verifiedMovies: VerifiedMovieLead[];
+  verifiedGames: VerifiedGameLead[];
   verifiedArtworks: VerifiedMuseumArtwork[];
 }
 
@@ -895,7 +930,18 @@ export async function discoverRealWorldCandidates(personName: string): Promise<C
   const clean = personName.trim();
   const cacheKey = normalizeTitle(clean);
   if (!cacheKey || cacheKey.length < 2) {
-    return { books: [], songs: [], games: [], art: [], verifiedArtworks: [] };
+    return {
+      books: [],
+      songs: [],
+      movies: [],
+      games: [],
+      art: [],
+      verifiedBooks: [],
+      verifiedSongs: [],
+      verifiedMovies: [],
+      verifiedGames: [],
+      verifiedArtworks: [],
+    };
   }
 
   const cached = discoveryCache.get(cacheKey);
@@ -903,87 +949,394 @@ export async function discoverRealWorldCandidates(personName: string): Promise<C
     return cached.result;
   }
 
-  const [books, songs, games, artDiscovery] = await Promise.all([
-    // 1. Books (Open Library)
-    (async (): Promise<string[]> => {
-      const data = await fetchJsonSafe(
-        `https://openlibrary.org/search.json?title=${encodeURIComponent(clean)}&limit=8&fields=title,author_name,first_publish_year`,
-        DISCOVERY_TIMEOUT_MS
-      );
-      const docs: any[] = data?.docs || [];
+  const [booksDiscovery, songsDiscovery, moviesDiscovery, gamesDiscovery, artDiscovery] = await Promise.all([
+    // 1. Books (Apple Books + Wikipedia + Open Library in parallel so slow OL never yields 0)
+    (async (): Promise<{ leads: string[]; verifiedBooks: VerifiedBookLead[] }> => {
+      const [itunesData, wikiData, olData] = await Promise.all([
+        fetchJsonSafe(
+          `https://itunes.apple.com/search?term=${encodeURIComponent(clean)}&media=ebook&limit=12`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+        fetchJsonSafe(
+          `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+            `"${clean}" ("novel" OR "book" OR "memoir")`
+          )}&format=json&srlimit=8&utf8=1`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+        fetchJsonSafe(
+          `https://openlibrary.org/search.json?title=${encodeURIComponent(clean)}&limit=8&fields=title,author_name,first_publish_year,edition_count`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+      ]);
+
+      const verifiedBooks: VerifiedBookLead[] = [];
       const seen = new Set<string>();
-      const out: string[] = [];
-      for (const doc of docs) {
+      const BOOK_NOISE_RE = /\b(summary|study guide|workbook|coloring book|journal|notebook|blank lined|needlepoint|embroidery|knitting|crochet|cookbook)\b/i;
+
+      const addBook = (book: VerifiedBookLead) => {
+        const title = cleanMuseumTitle(book.title);
+        const author = cleanMuseumTitle(book.author);
+        if (!title || !author || title.length < 2 || title.length > 120) return;
+        if (BOOK_NOISE_RE.test(title)) return;
+        if (!hasWholeWord(title, clean) && !hasWholeWord(author, clean) && !hasWholeWord(book.note, clean)) return;
+        const key = normalizeTitle(title);
+        if (!key || seen.has(key)) return;
+        seen.add(key);
+        verifiedBooks.push({
+          title,
+          author,
+          year: String(book.year || '').trim().slice(0, 12),
+          note: cleanMuseumTitle(book.note).slice(0, 220),
+          source: book.source,
+        });
+      };
+
+      // A. Wikipedia literary works (classics & notable novels mentioning or written by clean)
+      const BIO_SNIPPET_RE =
+        /\b(?:born\s+(?:January|February|March|April|May|June|July|August|September|October|November|December|\d{1,2}\s|\d{4})|(?:is|was)\s+an?\s+(?:[A-Za-z-]+\s+){0,2}(?:actress|actor|filmmaker|director|producer|screenwriter|author|novelist|writer|poet|singer|musician|comedian))\b/i;
+      const wikiHits: any[] = wikiData?.query?.search || [];
+      for (const hit of wikiHits) {
+        const rawTitle = String(hit?.title || '').trim();
+        const snippet = stripHtmlTags(String(hit?.snippet || '')).trim();
+        if (!rawTitle || /may refer to/i.test(snippet)) continue;
+        if (BIO_SNIPPET_RE.test(snippet)) continue;
+        const isBookArticle =
+          /\((?:\d{4}\s+)?(?:novel|book|novella|memoir|play|poem|story)\)/i.test(rawTitle) ||
+          /\b(?:is a|was a)\b[^.]{0,55}\b(?:novel|novella|book|memoir|autobiography|children'?s book|young adult)\b/i.test(
+            snippet
+          );
+        if (!isBookArticle) continue;
+        if (!hasWholeWord(`${rawTitle} ${snippet}`, clean)) continue;
+
+        const cleanTitle = rawTitle.replace(/\s*\([^)]*(?:novel|book|novella|memoir|play|poem|story)[^)]*\)\s*$/i, '').trim();
+        const authorMatch = snippet.match(
+          /\b(?:written\s+)?by\s+(?:(?:American|British|Canadian|Australian|English|French|German|Irish|Scottish|Swedish|Japanese|author|writer|novelist)\s+)*([A-Z][\p{L}'’-]+(?:\s+(?:[A-Z]\.|[A-Z][\p{L}'’-]+)){1,2})/u
+        );
+        const yearMatch = snippet.match(/\b(18\d{2}|19\d{2}|20[0-2]\d)\b/);
+        const author = authorMatch ? authorMatch[1].trim() : '';
+        if (!author) continue;
+
+        addBook({
+          title: cleanTitle,
+          author,
+          year: yearMatch ? yearMatch[1] : '',
+          note: snippet,
+          source: 'Wikipedia Literary Archive',
+        });
+      }
+
+      // B. Apple Books (fast, mainstream commercially published ebooks)
+      const itunesResults: any[] = itunesData?.results || [];
+      for (const r of itunesResults) {
+        const t = String(r?.trackName || '').trim();
+        const a = String(r?.artistName || '').trim();
+        const releaseYear = String(r?.releaseDate || '').slice(0, 4);
+        if (!t || !a) continue;
+        if (!hasWholeWord(t, clean) && !hasWholeWord(a, clean)) continue;
+        const desc = stripHtmlTags(String(r?.description || '')).slice(0, 180);
+        addBook({
+          title: t,
+          author: a,
+          year: /^\d{4}$/.test(releaseYear) ? releaseYear : '',
+          note: desc || `Published book "${t}" by ${a}${releaseYear ? ` (${releaseYear})` : ''}.`,
+          source: 'Apple Books',
+        });
+      }
+
+      // C. Open Library (sorted by edition_count so real published editions come first)
+      const olDocs: any[] = [...(olData?.docs || [])].sort(
+        (a, b) => (Number(b?.edition_count) || 0) - (Number(a?.edition_count) || 0)
+      );
+      for (const doc of olDocs) {
         const t = String(doc?.title || '').trim();
         const a = Array.isArray(doc?.author_name) ? String(doc.author_name[0] || '').trim() : '';
         const y = doc?.first_publish_year ? String(doc.first_publish_year) : '';
         if (!t || !a || !hasWholeWord(t, clean)) continue;
-        const key = normalizeTitle(t);
-        if (!key || seen.has(key)) continue;
-        seen.add(key);
-        out.push(`"${t}" by ${a}${y ? ` (${y})` : ''}`);
-        if (out.length >= 3) break;
+        addBook({
+          title: t,
+          author: a,
+          year: y,
+          note: `Published literary work "${t}" by ${a}${y ? ` (${y})` : ''}, catalogued in Open Library.`,
+          source: 'Open Library',
+        });
       }
-      return out;
+
+      // Prefer books with title/author matching cleanly and diverse authors
+      const diverseBooks: VerifiedBookLead[] = [];
+      const authorCount = new Map<string, number>();
+      for (const b of verifiedBooks) {
+        const aKey = normalizeTitle(b.author);
+        const count = authorCount.get(aKey) || 0;
+        if (count >= 2 && verifiedBooks.length > 2) continue;
+        authorCount.set(aKey, count + 1);
+        diverseBooks.push(b);
+        if (diverseBooks.length >= 6) break;
+      }
+
+      const leads = diverseBooks
+        .slice(0, 3)
+        .map((b) => `"${b.title}" by ${b.author}${b.year ? ` (${b.year})` : ''}`);
+
+      return { leads, verifiedBooks: diverseBooks };
     })(),
 
-    // 2. Songs (Deezer — real commercial releases matching song title or recording artist)
-    (async (): Promise<string[]> => {
-      const data = await fetchJsonSafe(
-        `https://api.deezer.com/search?q=${encodeURIComponent(clean)}&limit=15`,
-        DISCOVERY_TIMEOUT_MS
-      );
-      const tracks: any[] = data?.data || [];
+    // 2. Songs (Deezer + Apple Music fallback — real commercial releases matching song title or recording artist)
+    (async (): Promise<{ leads: string[]; verifiedSongs: VerifiedSongLead[] }> => {
+      const [deezerData, itunesData] = await Promise.all([
+        fetchJsonSafe(
+          `https://api.deezer.com/search?q=${encodeURIComponent(clean)}&limit=15`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+        fetchJsonSafe(
+          `https://itunes.apple.com/search?term=${encodeURIComponent(clean)}&entity=song&limit=10`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+      ]);
+
       const seen = new Set<string>();
-      const out: string[] = [];
-      for (const track of tracks) {
-        const t = String(track?.title_short || track?.title || '').trim();
-        const a = String(track?.artist?.name || '').trim();
-        if (!t || !a) continue;
+      const verifiedSongs: VerifiedSongLead[] = [];
+
+      const addSong = (title: string, artist: string, album: string, source: string) => {
+        const t = title.trim();
+        const a = artist.trim();
+        if (!t || !a) return;
         const combined = `${t} ${a}`.toLowerCase();
-        if (SONG_SPAM_KEYWORDS.some((bad) => combined.includes(bad))) continue;
-        if (!hasWholeWord(t, clean) && !hasWholeWord(a, clean)) continue;
+        if (SONG_SPAM_KEYWORDS.some((bad) => combined.includes(bad))) return;
+        if (!hasWholeWord(t, clean) && !hasWholeWord(a, clean)) return;
         const key = `${normalizeTitle(t)}::${normalizeTitle(a)}`;
-        if (seen.has(key)) continue;
+        if (!key || seen.has(key)) return;
         seen.add(key);
-        out.push(`"${t}" by ${a}`);
-        if (out.length >= 3) break;
+        verifiedSongs.push({ title: t, artist: a, album: album.trim(), source });
+      };
+
+      const tracks: any[] = deezerData?.data || [];
+      for (const track of tracks) {
+        addSong(
+          String(track?.title_short || track?.title || ''),
+          String(track?.artist?.name || ''),
+          String(track?.album?.title || ''),
+          'Deezer'
+        );
       }
-      return out;
+
+      const itunesSongs: any[] = itunesData?.results || [];
+      for (const s of itunesSongs) {
+        addSong(
+          String(s?.trackName || ''),
+          String(s?.artistName || ''),
+          String(s?.collectionName || ''),
+          'Apple Music'
+        );
+      }
+
+      const capped = verifiedSongs.slice(0, 6);
+      const leads = capped.slice(0, 3).map((s) => `"${s.title}" by ${s.artist}`);
+      return { leads, verifiedSongs: capped };
     })(),
 
-    // 3. Video Games (Wikipedia — finds playable characters & titles across Nintendo/Sony/Xbox/PC)
-    (async (): Promise<string[]> => {
-      const q = `"${clean}" "video game"`;
-      const data = await fetchJsonSafe(
-        `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
-          q
-        )}&format=json&srlimit=8&utf8=1`,
-        DISCOVERY_TIMEOUT_MS
-      );
-      const hits: any[] = data?.query?.search || [];
+    // 3. Film & TV (Wikipedia Film/TV + Apple iTunes Movies/TV — real commercial screen works)
+    (async (): Promise<{ leads: string[]; verifiedMovies: VerifiedMovieLead[] }> => {
+      const [wikiTitleData, wikiGeneralData, itunesData] = await Promise.all([
+        fetchJsonSafe(
+          `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+            `intitle:"${clean}" (film OR television OR series OR movie)`
+          )}&format=json&srlimit=6&utf8=1`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+        fetchJsonSafe(
+          `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+            `"${clean}" ("television series" OR "comedy-drama" OR "drama series" OR "feature film")`
+          )}&format=json&srlimit=8&utf8=1`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+        fetchJsonSafe(
+          `https://itunes.apple.com/search?term=${encodeURIComponent(clean)}&entity=movie,tvSeason&limit=10`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+      ]);
+
+      const verifiedMovies: VerifiedMovieLead[] = [];
       const seen = new Set<string>();
-      const out: string[] = [];
+
+      const addMovie = (movie: VerifiedMovieLead) => {
+        const title = cleanMuseumTitle(movie.title);
+        if (!title || title.length < 2 || title.length > 110) return;
+        if (!hasWholeWord(title, clean) && !hasWholeWord(movie.note, clean)) return;
+        const key = normalizeTitle(title);
+        if (!key || seen.has(key)) return;
+        seen.add(key);
+        verifiedMovies.push({
+          title,
+          year: String(movie.year || '').trim().slice(0, 12),
+          note: cleanMuseumTitle(movie.note).slice(0, 220),
+          source: movie.source,
+        });
+      };
+
+      const wikiHits: any[] = [
+        ...(wikiTitleData?.query?.search || []),
+        ...(wikiGeneralData?.query?.search || []),
+      ];
+
+      const BIO_SNIPPET_RE =
+        /\b(?:born\s+(?:January|February|March|April|May|June|July|August|September|October|November|December|\d{1,2}\s|\d{4})|(?:is|was)\s+an?\s+(?:[A-Za-z-]+\s+){0,2}(?:actress|actor|filmmaker|director|producer|screenwriter|author|novelist|writer|poet|singer|musician|comedian))\b/i;
+
+      for (const hit of wikiHits) {
+        const rawTitle = String(hit?.title || '').trim();
+        const snippet = stripHtmlTags(String(hit?.snippet || '')).trim();
+        if (!rawTitle || /may refer to/i.test(snippet)) continue;
+        if (/^list of /i.test(rawTitle)) continue;
+        if (BIO_SNIPPET_RE.test(snippet)) continue;
+
+        const isScreenWork =
+          /\((?:\d{4}\s+)?(?:film|movie|tv series|television series|miniseries|tv film|sitcom|animated series)\)/i.test(
+            rawTitle
+          ) ||
+          /\b(?:is a|was a)\b[^.]{0,55}\b(?:film|movie|television series|tv series|comedy-drama|drama series|comedy series|sitcom|miniseries|soap opera|animated series|documentary)\b/i.test(
+            snippet
+          );
+        if (!isScreenWork) continue;
+        if (!hasWholeWord(`${rawTitle} ${snippet}`, clean)) continue;
+
+        const cleanTitle = rawTitle
+          .replace(
+            /\s*\([^)]*(?:film|movie|tv series|television series|miniseries|sitcom|animated series)[^)]*\)\s*$/i,
+            ''
+          )
+          .trim();
+        const yearMatch = rawTitle.match(/\b(19\d{2}|20[0-2]\d)\b/) || snippet.match(/\b(19\d{2}|20[0-2]\d)\b/);
+        addMovie({
+          title: cleanTitle,
+          year: yearMatch ? yearMatch[1] : '',
+          note: snippet,
+          source: 'Wikipedia Film & TV Archive',
+        });
+      }
+
+      const itunesItems: any[] = itunesData?.results || [];
+      for (const r of itunesItems) {
+        const rawName = String(r?.trackName || r?.collectionName || '').trim();
+        const cleanTitle = rawName.replace(/,?\s*(?:Season|Series|Vol\.?|Volume)\s+\d+.*$/i, '').trim();
+        const desc = stripHtmlTags(String(r?.longDescription || r?.shortDescription || '')).trim();
+        const releaseYear = String(r?.releaseDate || '').slice(0, 4);
+        if (!cleanTitle) continue;
+        // Strict whole-word match prevents "Eric" matching "Erica"
+        if (!hasWholeWord(cleanTitle, clean) && !hasWholeWord(desc, clean)) continue;
+        addMovie({
+          title: cleanTitle,
+          year: /^\d{4}$/.test(releaseYear) ? releaseYear : '',
+          note: desc || `Screen release "${cleanTitle}"${releaseYear ? ` (${releaseYear})` : ''} featuring ${clean}.`,
+          source: 'Apple TV & Movies',
+        });
+      }
+
+      const capped = verifiedMovies.slice(0, 6);
+      const leads = capped
+        .slice(0, 3)
+        .map((m) => `"${m.title}"${m.year ? ` (${m.year})` : ''} — ${m.note.slice(0, 100)}`);
+      return { leads, verifiedMovies: capped };
+    })(),
+
+    // 4. Video Games (Steam Store + Wikipedia — finds playable characters & commercial titles across PC/Console)
+    (async (): Promise<{ leads: string[]; verifiedGames: VerifiedGameLead[] }> => {
+      const q = `"${clean}" "video game"`;
+      const [steamData, wikiData] = await Promise.all([
+        fetchJsonSafe(
+          `https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(clean)}&l=english&cc=US`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+        fetchJsonSafe(
+          `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+            q
+          )}&format=json&srlimit=8&utf8=1`,
+          DISCOVERY_TIMEOUT_MS
+        ),
+      ]);
+
+      const seen = new Set<string>();
+      const verifiedGames: VerifiedGameLead[] = [];
+
+      const addGame = (game: VerifiedGameLead) => {
+        const title = cleanMuseumTitle(game.title);
+        if (!title || title.length < 2 || title.length > 100) return;
+        const lower = `${title} ${game.note}`.toLowerCase();
+        if (BANNED_GAME_PORTALS.some((portal) => lower.includes(portal))) return;
+        if (!hasWholeWord(title, clean) && !hasWholeWord(game.note, clean)) return;
+        const key = normalizeTitle(title);
+        if (!key || seen.has(key)) return;
+        seen.add(key);
+        verifiedGames.push({
+          title,
+          year: String(game.year || '').trim().slice(0, 12),
+          ...(game.character ? { character: game.character } : {}),
+          note: cleanMuseumTitle(game.note).slice(0, 220),
+          source: game.source,
+        });
+      };
+
+      // A. Steam commercial releases matching name cleanly
+      const steamItems: any[] = steamData?.items || [];
+      for (const sItem of steamItems) {
+        const title = String(sItem?.name || '').trim();
+        if (!title || !hasWholeWord(title, clean)) continue;
+        addGame({
+          title,
+          year: '',
+          note: `Commercial video game "${title}" available on Steam, featuring the name ${clean}.`,
+          source: 'Steam Store',
+        });
+      }
+
+      // B. Wikipedia console/PC games & character pages
+      const hits: any[] = wikiData?.query?.search || [];
       for (const hit of hits) {
         const hitTitle = String(hit?.title || '').trim();
         const snippet = stripHtmlTags(String(hit?.snippet || '')).trim();
         const lowerTitle = hitTitle.toLowerCase();
-        if (!hitTitle) continue;
-        if (lowerTitle.startsWith('list of ') && !snippet.toLowerCase().includes('video game')) continue;
+        if (!hitTitle || /may refer to/i.test(snippet)) continue;
+        if (lowerTitle.startsWith('list of ')) continue;
         if (!hasWholeWord(`${hitTitle} ${snippet}`, clean)) continue;
         const combined = `${lowerTitle} ${snippet.toLowerCase()}`;
         if (!GAME_WIKI_KEYWORDS.some((kw) => combined.includes(kw))) continue;
+
+        const yearMatch = snippet.match(/\b(19[89]\d|20[0-2]\d)\b/);
+        // Handle character pages like "Erica Anderson (Catherine)" -> surface game title "Catherine"
+        const charParenMatch = hitTitle.match(/^(.+?)\s*\(([^)]+)\)$/);
+        if (
+          charParenMatch &&
+          !/video game|series|franchise/i.test(charParenMatch[2]) &&
+          /\b(?:fictional character|playable character|protagonist|character in)\b/i.test(snippet)
+        ) {
+          addGame({
+            title: charParenMatch[2].trim(),
+            character: charParenMatch[1].trim(),
+            year: yearMatch ? yearMatch[1] : '',
+            note: snippet,
+            source: 'Wikipedia Gaming Archive',
+          });
+          continue;
+        }
+
         const cleanTitle = hitTitle.replace(/\s*\([^)]*video game[^)]*\)\s*$/i, '').trim();
-        const key = normalizeTitle(cleanTitle);
-        if (!key || seen.has(key)) continue;
-        seen.add(key);
-        out.push(`"${cleanTitle}" — ${snippet.slice(0, 110)}`);
-        if (out.length >= 3) break;
+        // Skip disambiguation-style snippets listing unrelated meanings (e.g. spider genus)
+        if (/genus|municipality|village in/i.test(snippet) && !/\(video game\)/i.test(hitTitle)) continue;
+
+        addGame({
+          title: cleanTitle,
+          year: yearMatch ? yearMatch[1] : '',
+          note: snippet,
+          source: 'Wikipedia Gaming Archive',
+        });
       }
-      return out;
+
+      const capped = verifiedGames.slice(0, 6);
+      const leads = capped
+        .slice(0, 3)
+        .map((g) => `"${g.title}"${g.character ? ` (character: ${g.character})` : ''} — ${g.note.slice(0, 100)}`);
+      return { leads, verifiedGames: capped };
     })(),
 
-    // 4. Fine Art (V&A Museum + Cleveland Museum of Art + Art Institute of Chicago + The Met + Wikipedia artists)
+    // 5. Fine Art (V&A Museum + Cleveland Museum of Art + Art Institute of Chicago + The Met + Wikipedia artists)
     (async (): Promise<{ leads: string[]; verifiedArtworks: VerifiedMuseumArtwork[] }> => {
       const [aicData, vamActorData, vamTitleData, cmaData, metArtistData, wikiArtistData] = await Promise.all([
         fetchJsonSafe(
@@ -1146,10 +1499,15 @@ export async function discoverRealWorldCandidates(personName: string): Promise<C
   ]);
 
   const result: CatalogDiscoveryResult = {
-    books,
-    songs,
-    games,
+    books: booksDiscovery.leads,
+    songs: songsDiscovery.leads,
+    movies: moviesDiscovery.leads,
+    games: gamesDiscovery.leads,
     art: artDiscovery.leads,
+    verifiedBooks: booksDiscovery.verifiedBooks,
+    verifiedSongs: songsDiscovery.verifiedSongs,
+    verifiedMovies: moviesDiscovery.verifiedMovies,
+    verifiedGames: gamesDiscovery.verifiedGames,
     verifiedArtworks: artDiscovery.verifiedArtworks,
   };
 
@@ -1163,7 +1521,7 @@ export async function discoverRealWorldCandidates(personName: string): Promise<C
 }
 
 /**
- * Formats pre-discovered real-world leads into a compact prompt block (~150-250 tokens max).
+ * Formats pre-discovered real-world leads into a compact prompt block (~180-300 tokens max).
  */
 export function formatDiscoveryLeadsForPrompt(
   leads: CatalogDiscoveryResult,
@@ -1175,6 +1533,9 @@ export function formatDiscoveryLeadsForPrompt(
   }
   if ((targetCategory === 'all' || targetCategory === 'songs') && leads.songs.length > 0) {
     lines.push(`- Songs: ${leads.songs.join(' | ')}`);
+  }
+  if ((targetCategory === 'all' || targetCategory === 'movies') && leads.movies.length > 0) {
+    lines.push(`- Film & TV: ${leads.movies.join(' | ')}`);
   }
   if ((targetCategory === 'all' || targetCategory === 'games') && leads.games.length > 0) {
     lines.push(`- Video Games: ${leads.games.join(' | ')}`);

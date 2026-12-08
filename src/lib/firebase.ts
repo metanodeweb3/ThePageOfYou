@@ -117,7 +117,7 @@ export async function getCachedNameData(name: string): Promise<PersonNameData | 
       const firestoreData = docSnap.data();
       if (!firestoreData) return null;
       const schemaVersion = typeof firestoreData.schemaVersion === 'number' ? firestoreData.schemaVersion : 0;
-      if (schemaVersion < 5) return null;
+      if (schemaVersion < 6) return null;
 
       if (firestoreData.data && isClientCachedDataUsable(firestoreData.data)) {
         return firestoreData.data as PersonNameData;
@@ -144,7 +144,7 @@ export async function cacheNameData(nameData: PersonNameData): Promise<void> {
       {
         name: formatDisplayName(nameData.name),
         data: nameData,
-        schemaVersion: 5,
+        schemaVersion: 6,
         lastSearchedAt: new Date().toISOString(),
       },
       { merge: true }

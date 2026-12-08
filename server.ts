@@ -31,13 +31,13 @@ import {
   discoverRealWorldCandidates,
   filterVerifiedCulturalItems,
   formatDiscoveryLeadsForPrompt,
+  type CatalogDiscoveryResult,
   type VerifiableCategory,
-  type VerifiedMuseumArtwork,
 } from './src/server/catalogVerifier';
 
 dotenv.config();
 
-const CURRENT_SCHEMA_VERSION = 5;
+const CURRENT_SCHEMA_VERSION = 6;
 
 const app = express();
 app.disable('x-powered-by');
@@ -277,41 +277,119 @@ function isCachedDataValid(data: any, searchName: string): boolean {
   return totalValidItems >= 1;
 }
 
+const EMPTY_DISCOVERY_LEADS: CatalogDiscoveryResult = {
+  books: [],
+  songs: [],
+  movies: [],
+  games: [],
+  art: [],
+  verifiedBooks: [],
+  verifiedSongs: [],
+  verifiedMovies: [],
+  verifiedGames: [],
+  verifiedArtworks: [],
+};
+
 /**
- * Converts already-verified museum catalog objects (V&A, Cleveland Museum of Art, AIC, The Met)
- * into clean ArtReference entries whenever Gemini omits fine art or guesses unverifiable titles.
+ * Converts already-verified public catalog items (Apple Books/TV/Music, Open Library,
+ * Deezer, Steam, Wikipedia, V&A, Cleveland Museum of Art, AIC, The Met) into clean
+ * reference entries whenever Gemini omits a category or guesses unverifiable titles.
  */
-function buildDirectMuseumArtItems(
-  verifiedArtworks: VerifiedMuseumArtwork[],
+function buildDirectCatalogItems(
+  category: VerifiableCategory,
+  leads: CatalogDiscoveryResult,
   existingTitleSet: Set<string>,
   maxToAdd: number,
   normalizedName: string,
   idSuffix: string,
   cleanName: string
 ): any[] {
-  if (!Array.isArray(verifiedArtworks) || verifiedArtworks.length === 0 || maxToAdd <= 0) {
-    return [];
-  }
+  if (!leads || maxToAdd <= 0) return [];
   const added: any[] = [];
-  for (let i = 0; i < verifiedArtworks.length && added.length < maxToAdd; i++) {
-    const work = verifiedArtworks[i];
-    const titleKey = String(work?.title || '').trim().toLowerCase();
-    if (!titleKey || existingTitleSet.has(titleKey)) continue;
+  const stamp = Date.now().toString(36);
 
-    const candidate = {
-      id: `${normalizedName}-art-${idSuffix}-${added.length + 1}-${Date.now().toString(36)}`,
-      title: work.title,
-      artist: work.artist,
-      ...(work.year ? { year: work.year } : {}),
-      ...(work.medium ? { medium: work.medium } : {}),
-      quote: `${work.title} by ${work.artist}${work.year ? ` (${work.year})` : ''}${work.medium ? `, ${work.medium}` : ''} — held in the permanent collection of the ${work.museum}.`,
-    };
-
-    if (!isValidCulturalItem(candidate, cleanName)) continue;
+  const tryPush = (title: string, candidate: any) => {
+    const titleKey = String(title || '').trim().toLowerCase();
+    if (!titleKey || existingTitleSet.has(titleKey)) return;
+    if (!isValidCulturalItem(candidate, cleanName)) return;
     existingTitleSet.add(titleKey);
     added.push(candidate);
+  };
+
+  if (category === 'books') {
+    for (const book of leads.verifiedBooks || []) {
+      if (added.length >= maxToAdd) break;
+      tryPush(book.title, {
+        id: `${normalizedName}-books-${idSuffix}-${added.length + 1}-${stamp}`,
+        title: book.title,
+        author: book.author,
+        ...(book.year ? { year: book.year } : {}),
+        quote: book.note || `"${book.title}" by ${book.author}${book.year ? ` (${book.year})` : ''}.`,
+        context: `Published literary work verified via ${book.source}, connected to ${cleanName}.`,
+      });
+    }
+  } else if (category === 'songs') {
+    for (const song of leads.verifiedSongs || []) {
+      if (added.length >= maxToAdd) break;
+      tryPush(song.title, {
+        id: `${normalizedName}-songs-${idSuffix}-${added.length + 1}-${stamp}`,
+        title: song.title,
+        artist: song.artist,
+        lyricsQuote: `Commercial recording "${song.title}" by ${song.artist}${song.album ? ` (from "${song.album}")` : ''}, verified via ${song.source}.`,
+        ...(song.album ? { albumVibe: song.album } : {}),
+      });
+    }
+  } else if (category === 'movies') {
+    for (const movie of leads.verifiedMovies || []) {
+      if (added.length >= maxToAdd) break;
+      tryPush(movie.title, {
+        id: `${normalizedName}-movies-${idSuffix}-${added.length + 1}-${stamp}`,
+        title: movie.title,
+        ...(movie.year ? { year: movie.year } : {}),
+        quote: movie.note || `Screen release "${movie.title}"${movie.year ? ` (${movie.year})` : ''} connected to ${cleanName}.`,
+      });
+    }
+  } else if (category === 'games') {
+    for (const game of leads.verifiedGames || []) {
+      if (added.length >= maxToAdd) break;
+      tryPush(game.title, {
+        id: `${normalizedName}-games-${idSuffix}-${added.length + 1}-${stamp}`,
+        title: game.title,
+        ...(game.character ? { character: game.character } : {}),
+        ...(game.year ? { year: game.year } : {}),
+        quote: game.note || `Commercial video game "${game.title}" connected to ${cleanName}.`,
+      });
+    }
+  } else if (category === 'art') {
+    for (const work of leads.verifiedArtworks || []) {
+      if (added.length >= maxToAdd) break;
+      tryPush(work.title, {
+        id: `${normalizedName}-art-${idSuffix}-${added.length + 1}-${stamp}`,
+        title: work.title,
+        artist: work.artist,
+        ...(work.year ? { year: work.year } : {}),
+        ...(work.medium ? { medium: work.medium } : {}),
+        quote: `${work.title} by ${work.artist}${work.year ? ` (${work.year})` : ''}${work.medium ? `, ${work.medium}` : ''} — held in the permanent collection of the ${work.museum}.`,
+      });
+    }
   }
+
   return added;
+}
+
+function hasDirectCatalogLeads(category: VerifiableCategory, leads: CatalogDiscoveryResult): boolean {
+  switch (category) {
+    case 'books':
+      return (leads.verifiedBooks?.length || 0) > 0;
+    case 'songs':
+      return (leads.verifiedSongs?.length || 0) > 0;
+    case 'movies':
+      return (leads.verifiedMovies?.length || 0) > 0;
+    case 'games':
+      return (leads.verifiedGames?.length || 0) > 0;
+    case 'art':
+      return (leads.verifiedArtworks?.length || 0) > 0;
+  }
 }
 
 /**
@@ -619,13 +697,7 @@ app.post('/api/lookup', async (req, res) => {
   const lookupPromise = (async () => {
     try {
       // Free public catalog pre-discovery ($0 API cost) so rare names surface real buyable works
-      const discoveryLeads = await discoverRealWorldCandidates(cleanName).catch(() => ({
-        books: [],
-        songs: [],
-        games: [],
-        art: [],
-        verifiedArtworks: [] as VerifiedMuseumArtwork[],
-      }));
+      const discoveryLeads = await discoverRealWorldCandidates(cleanName).catch(() => EMPTY_DISCOVERY_LEADS);
       const leadsBlock = formatDiscoveryLeadsForPrompt(discoveryLeads, 'all');
 
       const prompt = `Cultural historian for "The Page of You". Return strict JSON for the name "${cleanName}".
@@ -812,7 +884,7 @@ ETYMOLOGY & ACROSTIC:
           }));
         };
 
-        const [books, songs, movies, games, geminiArt] = await Promise.all([
+        const [geminiBooks, geminiSongs, geminiMovies, geminiGames, geminiArt] = await Promise.all([
           ensureIdsAndVerify(parsedData.books, 'books'),
           ensureIdsAndVerify(parsedData.songs, 'songs'),
           ensureIdsAndVerify(parsedData.movies, 'movies'),
@@ -820,22 +892,32 @@ ETYMOLOGY & ACROSTIC:
           ensureIdsAndVerify(parsedData.art, 'art'),
         ]);
 
-        // Top up Fine Art with already-verified museum catalog works if Gemini returned fewer than 2
-        const art = [...geminiArt];
-        if (art.length < 2 && discoveryLeads.verifiedArtworks.length > 0) {
-          const seenArtTitles = new Set(
-            art.map((a: any) => String(a?.title || '').trim().toLowerCase()).filter(Boolean)
-          );
-          const museumFallback = buildDirectMuseumArtItems(
-            discoveryLeads.verifiedArtworks,
-            seenArtTitles,
-            2 - art.length,
-            normalizedName,
-            'museum',
-            cleanName
-          );
-          art.push(...museumFallback);
-        }
+        // Ensure every real name surfaces verified catalog works across all 5 categories on initial search
+        const topUpCategory = (items: any[], cat: VerifiableCategory, minDesired: number) => {
+          const out = [...items];
+          if (out.length < minDesired && hasDirectCatalogLeads(cat, discoveryLeads)) {
+            const seenTitles = new Set(
+              out.map((item: any) => String(item?.title || '').trim().toLowerCase()).filter(Boolean)
+            );
+            const fallbackItems = buildDirectCatalogItems(
+              cat,
+              discoveryLeads,
+              seenTitles,
+              Math.max(2 - out.length, minDesired - out.length),
+              normalizedName,
+              'catalog',
+              cleanName
+            );
+            out.push(...fallbackItems);
+          }
+          return out;
+        };
+
+        const books = topUpCategory(geminiBooks, 'books', 1);
+        const songs = topUpCategory(geminiSongs, 'songs', 1);
+        const movies = topUpCategory(geminiMovies, 'movies', 1);
+        const games = topUpCategory(geminiGames, 'games', 1);
+        const art = topUpCategory(geminiArt, 'art', 2);
 
         parsedData.name = cleanName;
         parsedData.books = books;
@@ -1103,13 +1185,7 @@ app.post('/api/enrich-category', async (req, res) => {
     return res.status(400).json({ error: 'Invalid enrichment category', items: [] });
   }
 
-  const enrichLeads = await discoverRealWorldCandidates(cleanName).catch(() => ({
-    books: [],
-    songs: [],
-    games: [],
-    art: [],
-    verifiedArtworks: [] as VerifiedMuseumArtwork[],
-  }));
+  const enrichLeads = await discoverRealWorldCandidates(cleanName).catch(() => EMPTY_DISCOVERY_LEADS);
   const enrichLeadsBlock = formatDiscoveryLeadsForPrompt(
     enrichLeads,
     targetCategory as VerifiableCategory | 'all'
@@ -1186,9 +1262,10 @@ STRICT ANTI-HALLUCINATION RULES:
         }
       }
 
+      const targetCatTyped = targetCategory as VerifiableCategory;
       if (!enrichedData) {
-        if (targetCategory === 'art' && enrichLeads.verifiedArtworks.length > 0) {
-          enrichedData = { art: [] };
+        if (hasDirectCatalogLeads(targetCatTyped, enrichLeads)) {
+          enrichedData = { [targetCatTyped]: [] };
         } else {
           return {
             success: false,
@@ -1229,24 +1306,25 @@ STRICT ANTI-HALLUCINATION RULES:
         })
       );
 
-      // For Fine Art enrichment, top up directly from already-verified museum records if fewer than 2 items were added
-      if (targetCategory === 'art' && addedCount < 2 && enrichLeads.verifiedArtworks.length > 0) {
-        const currentArt = Array.isArray(enrichedData.art) ? enrichedData.art : [];
-        const seenArtTitles = new Set<string>([
+      // Top up any enriched category directly from verified public catalog leads if fewer than 2 items were added
+      if (addedCount < 2 && hasDirectCatalogLeads(targetCatTyped, enrichLeads)) {
+        const currentItems = Array.isArray(enrichedData[targetCatTyped]) ? enrichedData[targetCatTyped] : [];
+        const seenTitles = new Set<string>([
           ...existingTitleSet,
-          ...currentArt.map((a: any) => String(a?.title || '').trim().toLowerCase()).filter(Boolean),
+          ...currentItems.map((item: any) => String(item?.title || '').trim().toLowerCase()).filter(Boolean),
         ]);
-        const directMuseumArt = buildDirectMuseumArtItems(
-          enrichLeads.verifiedArtworks,
-          seenArtTitles,
+        const directItems = buildDirectCatalogItems(
+          targetCatTyped,
+          enrichLeads,
+          seenTitles,
           2 - addedCount,
           normalizedName,
-          'museum-enriched',
+          'catalog-enriched',
           cleanName
         );
-        if (directMuseumArt.length > 0) {
-          enrichedData.art = [...currentArt, ...directMuseumArt];
-          addedCount += directMuseumArt.length;
+        if (directItems.length > 0) {
+          enrichedData[targetCatTyped] = [...currentItems, ...directItems];
+          addedCount += directItems.length;
         }
       }
 
