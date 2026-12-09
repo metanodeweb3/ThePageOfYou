@@ -1,5 +1,6 @@
 import { PersonNameData } from '../types';
 import {
+  SITE_LOGO_URL,
   SITE_NAME,
   SITE_URL,
   PageSeoMeta,
@@ -167,7 +168,7 @@ export function renderHomeHtml(templateHtml: string): string {
         '@type': 'Organization',
         name: SITE_NAME,
         url: `${SITE_URL}/`,
-        logo: meta.ogImage,
+        logo: SITE_LOGO_URL,
       },
       {
         '@type': 'WebApplication',

@@ -4,6 +4,9 @@ import { normalizeText } from './searchEngine';
 
 export const SITE_URL = 'https://thepageofyou.com';
 export const SITE_NAME = 'The Page of You';
+export const OG_IMAGE_VERSION = '2';
+export const SITE_LOGO_URL = `${SITE_URL}/icon-512.png`;
+export const DEFAULT_OG_IMAGE_URL = `${SITE_URL}/og/default.png?v=${OG_IMAGE_VERSION}`;
 
 /**
  * Curated novelty/non-given-name entries that remain searchable on demand,
@@ -226,7 +229,7 @@ export function buildHomeSeo(): PageSeoMeta {
     description:
       'Discover the etymology, meaning, and cultural history behind any name. Explore verified song lyrics, book quotes, film lines, and custom acrostic poems.',
     canonical: `${SITE_URL}/`,
-    ogImage: `${SITE_URL}/og/default.png`,
+    ogImage: DEFAULT_OG_IMAGE_URL,
     ogImageAlt: 'The Page of You — Name Etymology, Meaning, Acrostic Poems & Cultural Archive',
     robots: 'index, follow',
   };
@@ -238,7 +241,7 @@ export function buildDirectorySeo(): PageSeoMeta {
     description:
       'Browse our curated A–Z archive of name etymologies, origins, custom acrostic poems, and verified references across books, songs, films, games, and art.',
     canonical: `${SITE_URL}/names`,
-    ogImage: `${SITE_URL}/og/default.png`,
+    ogImage: DEFAULT_OG_IMAGE_URL,
     ogImageAlt: 'Browse Name Etymology, Meanings & Acrostic Poems Directory on The Page of You',
     robots: 'index, follow',
   };
@@ -252,7 +255,7 @@ export function buildSongsHubSeo(): PageSeoMeta {
       158
     ),
     canonical: `${SITE_URL}/songs-with-names`,
-    ogImage: `${SITE_URL}/og/default.png`,
+    ogImage: DEFAULT_OG_IMAGE_URL,
     ogImageAlt: 'Iconic Songs & Lyrics Featuring Names on The Page of You',
     robots: 'index, follow',
   };
@@ -266,7 +269,7 @@ export function buildBooksHubSeo(): PageSeoMeta {
       158
     ),
     canonical: `${SITE_URL}/books`,
-    ogImage: `${SITE_URL}/og/default.png`,
+    ogImage: DEFAULT_OG_IMAGE_URL,
     ogImageAlt: 'Books & Literary Quotes Featuring Names on The Page of You',
     robots: 'index, follow',
   };
@@ -280,7 +283,7 @@ export function buildMoviesHubSeo(): PageSeoMeta {
       158
     ),
     canonical: `${SITE_URL}/film-and-tv`,
-    ogImage: `${SITE_URL}/og/default.png`,
+    ogImage: DEFAULT_OG_IMAGE_URL,
     ogImageAlt: 'Film & TV Quotes Featuring Names on The Page of You',
     robots: 'index, follow',
   };
@@ -294,7 +297,7 @@ export function buildGamesHubSeo(): PageSeoMeta {
       158
     ),
     canonical: `${SITE_URL}/video-games`,
-    ogImage: `${SITE_URL}/og/default.png`,
+    ogImage: DEFAULT_OG_IMAGE_URL,
     ogImageAlt: 'Video Games & Gaming Lore Featuring Names on The Page of You',
     robots: 'index, follow',
   };
@@ -308,7 +311,7 @@ export function buildArtHubSeo(): PageSeoMeta {
       158
     ),
     canonical: `${SITE_URL}/fine-art`,
-    ogImage: `${SITE_URL}/og/default.png`,
+    ogImage: DEFAULT_OG_IMAGE_URL,
     ogImageAlt: 'Fine Art & Famous Artists Connected to Names on The Page of You',
     robots: 'index, follow',
   };
@@ -322,7 +325,7 @@ export function buildAcrosticHubSeo(): PageSeoMeta {
       158
     ),
     canonical: `${SITE_URL}/acrostic-name-poems`,
-    ogImage: `${SITE_URL}/og/default.png`,
+    ogImage: DEFAULT_OG_IMAGE_URL,
     ogImageAlt: 'Acrostic Name Poems Gallery & Printable Keepsake Archive on The Page of You',
     robots: 'index, follow',
   };
@@ -362,7 +365,7 @@ export function buildNameSeo(
     title,
     description,
     canonical: `${SITE_URL}/name/${slug}`,
-    ogImage: `${SITE_URL}/og/${slug}.png`,
+    ogImage: `${SITE_URL}/og/${slug}.png?v=${OG_IMAGE_VERSION}`,
     ogImageAlt: `${displayName} — Name Etymology, Meaning & Acrostic Poem Keepsake Card`,
     robots: canIndex ? 'index, follow' : 'noindex, follow',
   };

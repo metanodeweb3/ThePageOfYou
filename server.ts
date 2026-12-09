@@ -573,9 +573,9 @@ app.get('/og/:nameSlug.png', async (req, res) => {
 app.get(['/api/og-image', '/api/og-image/:nameSlug'], (req, res) => {
   const rawSlug = safeDecodeURIComponent(req.params.nameSlug || '').trim();
   if (!rawSlug || !isValidNameInput(rawSlug).valid) {
-    return res.redirect(301, '/og/default.png');
+    return res.redirect(301, '/og/default.png?v=2');
   }
-  return res.redirect(301, `/og/${getNameSlug(rawSlug)}.png`);
+  return res.redirect(301, `/og/${getNameSlug(rawSlug)}.png?v=2`);
 });
 
 // Read-only Directory API for SPA navigation (strictly curated, zero Gemini calls)
